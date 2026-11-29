@@ -1,5 +1,6 @@
 //! PdfCraft patch (#1095): pinch support adapted from rust-windowing/winit#4338.
-//! Only pinch is backported; scale deltas use the logarithmic units egui-winit consumes.
+//! Scale deltas use the logarithmic units egui-winit consumes. Rotation uses winit's
+//! counterclockwise degrees, adapted from storytold/winit#21.
 
 use std::sync::Mutex;
 
@@ -16,7 +17,7 @@ use crate::event::WindowEvent;
 use crate::platform_impl::wayland::state::WinitState;
 use crate::platform_impl::wayland::{make_wid, DeviceId, WindowId};
 
-use super::pinch_state::{PinchEvent, PinchState};
+use super::pinch_state::{PinchEvent, PinchState, RotationEvent};
 
 pub struct PointerGesturesState(pub ZwpPointerGesturesV1);
 
@@ -32,28 +33,35 @@ impl PointerGesturesState {
 #[derive(Debug, Default)]
 pub struct PointerGestureData(Mutex<PinchState<WindowId>>);
 
-fn emit(state: &mut WinitState, event: Option<PinchEvent<WindowId>>) {
-    if let Some(event) = event {
-        // The window may have closed while a gesture was in progress.
-        if state.windows.get_mut().contains_key(&event.window) {
-            state.events_sink.push_window_event(
-                WindowEvent::PinchGesture {
-                    device_id: crate::event::DeviceId(crate::platform_impl::DeviceId::Wayland(
-                        DeviceId,
-                    )),
-                    delta: event.delta,
-                    phase: event.phase,
-                },
-                event.window,
-            );
-        }
+fn emit(
+    state: &mut WinitState,
+    pinch: Option<PinchEvent<WindowId>>,
+    rotation: Option<RotationEvent<WindowId>>,
+) {
+    let device_id = crate::event::DeviceId(crate::platform_impl::DeviceId::Wayland(DeviceId));
+    let rotation = rotation.or_else(|| pinch.as_ref().and_then(PinchEvent::rotation_boundary));
+    // A window may have closed while the gesture was in progress.
+    let windows = state.windows.get_mut();
+    let pinch = pinch.filter(|event| windows.contains_key(&event.window));
+    let rotation = rotation.filter(|event| windows.contains_key(&event.window));
+    if let Some(event) = pinch {
+        state.events_sink.push_window_event(
+            WindowEvent::PinchGesture { device_id, delta: event.delta, phase: event.phase },
+            event.window,
+        );
+    }
+    if let Some(event) = rotation {
+        state.events_sink.push_window_event(
+            WindowEvent::RotationGesture { device_id, delta: event.delta, phase: event.phase },
+            event.window,
+        );
     }
 }
 
 impl PointerGestureData {
     pub fn cancel(&self, state: &mut WinitState) {
         if let Ok(mut pinch) = self.0.lock() {
-            emit(state, pinch.end(true));
+            emit(state, pinch.end(true), None);
         }
     }
 }
@@ -81,20 +89,20 @@ impl Dispatch<ZwpPointerGesturePinchV1, PointerGestureData, WinitState> for Poin
         _: &QueueHandle<WinitState>,
     ) {
         let Ok(mut pinch) = data.0.lock() else { return };
-        let event = match event {
+        let (pinch, rotation) = match event {
             Event::Begin { surface, fingers, .. } => {
-                // Decoration/subsurface gestures must not zoom the document.
+                // Decoration/subsurface gestures must not affect the document.
                 let window = surface
                     .data::<SurfaceData>()
                     .filter(|data| data.parent_surface().is_none())
                     .map(|_| make_wid(&surface));
-                pinch.begin(window, fingers)
+                (pinch.begin(window, fingers), None)
             },
-            Event::Update { scale, .. } => pinch.update(scale),
-            Event::End { cancelled, .. } => pinch.end(cancelled != 0),
-            _ => None,
+            Event::Update { scale, rotation, .. } => (pinch.update(scale), pinch.rotate(rotation)),
+            Event::End { cancelled, .. } => (pinch.end(cancelled != 0), None),
+            _ => (None, None),
         };
-        emit(state, event);
+        emit(state, pinch, rotation);
     }
 }
 

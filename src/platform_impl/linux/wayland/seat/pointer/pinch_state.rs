@@ -1,4 +1,4 @@
-//! PdfCraft patch: translate Wayland's cumulative pinch scale into winit's log deltas.
+//! Translate Wayland pinch scale and rotation into winit's gesture conventions.
 
 use crate::event::TouchPhase;
 
@@ -19,6 +19,20 @@ pub(crate) struct PinchEvent<W> {
     pub window: W,
     pub phase: TouchPhase,
     pub delta: f64,
+}
+
+#[derive(Debug)]
+pub(crate) struct RotationEvent<W> {
+    pub window: W,
+    pub phase: TouchPhase,
+    pub delta: f32,
+}
+
+impl<W: Copy> PinchEvent<W> {
+    pub fn rotation_boundary(&self) -> Option<RotationEvent<W>> {
+        let (window, phase) = (self.window, self.phase);
+        (phase != TouchPhase::Moved).then_some(RotationEvent { window, phase, delta: 0.0 })
+    }
 }
 
 impl<W: Copy> PinchState<W> {
@@ -43,6 +57,17 @@ impl<W: Copy> PinchState<W> {
         }
         self.scale = scale;
         Some(PinchEvent { window, phase: TouchPhase::Moved, delta })
+    }
+
+    pub fn rotate(&self, clockwise_degrees: f64) -> Option<RotationEvent<W>> {
+        let window = self.window?;
+        // The protocol already reports a change since the last update, not an absolute angle.
+        let delta = -(clockwise_degrees as f32);
+        // Narrowing can overflow, and a zero change is not a rotation update.
+        if !delta.is_finite() || delta == 0.0 {
+            return None;
+        }
+        Some(RotationEvent { window, phase: TouchPhase::Moved, delta })
     }
 
     pub fn end(&mut self, cancelled: bool) -> Option<PinchEvent<W>> {

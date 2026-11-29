@@ -66,3 +66,51 @@ fn unsupported_fingers_or_surfaces_clear_the_active_gesture() {
         assert!(pinch.end(false).is_none());
     }
 }
+
+#[test]
+fn rotation_is_incremental_counterclockwise_degrees() {
+    let mut pinch = PinchState::default();
+    pinch.begin(Some(7), 2).unwrap();
+    for (clockwise, counterclockwise) in [(10.0, -10.0), (10.0, -10.0), (-2.5, 2.5)] {
+        let event = pinch.rotate(clockwise).unwrap();
+        assert_eq!(event.window, 7);
+        assert_eq!(event.phase, TouchPhase::Moved);
+        assert_eq!(event.delta, counterclockwise);
+    }
+}
+
+#[test]
+fn invalid_rotation_does_not_emit_or_change_pinch_scale() {
+    let mut pinch = PinchState::default();
+    pinch.begin(Some(1), 2).unwrap();
+    for degrees in [0.0, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX, -f64::MAX] {
+        assert!(pinch.rotate(degrees).is_none());
+    }
+    let moved = pinch.update(2.0).unwrap();
+    assert!((moved.delta.exp() - 2.0).abs() < 1e-12);
+    assert!(moved.rotation_boundary().is_none(), "a pinch update cannot synthesize rotation");
+    assert!(pinch.update(0.0).is_none());
+    assert_eq!(pinch.rotate(2.0).unwrap().delta, -2.0);
+}
+
+#[test]
+fn rotation_boundaries_follow_only_supported_active_gestures() {
+    let mut pinch = PinchState::default();
+    assert!(pinch.rotate(8.0).is_none());
+    for (window, fingers) in [(Some(1), 3), (None, 2)] {
+        assert!(pinch.begin(window, fingers).is_none());
+        assert!(pinch.rotate(8.0).is_none());
+    }
+    for cancelled in [false, true] {
+        let start = pinch.begin(Some(5), 2).unwrap().rotation_boundary().unwrap();
+        assert_eq!(start.window, 5);
+        assert_eq!(start.phase, TouchPhase::Started);
+        assert_eq!(start.delta, 0.0);
+        let finish = pinch.end(cancelled).unwrap().rotation_boundary().unwrap();
+        assert_eq!(finish.window, 5);
+        assert_eq!(finish.phase, if cancelled { TouchPhase::Cancelled } else { TouchPhase::Ended });
+        assert_eq!(finish.delta, 0.0);
+        assert!(pinch.rotate(8.0).is_none());
+        assert!(pinch.end(cancelled).is_none());
+    }
+}
