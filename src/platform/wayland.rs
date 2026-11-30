@@ -19,9 +19,10 @@ use std::ptr::NonNull;
 use std::sync::{Arc, Weak};
 use std::{fmt, io};
 
+use crate::error::NotSupportedError;
 use crate::event_loop::{ActiveEventLoop, EventLoop, EventLoopBuilder};
 use crate::monitor::MonitorHandle;
-use crate::window::{Window, WindowAttributes, WindowId};
+use crate::window::{ActivationToken, Window, WindowAttributes, WindowId};
 
 pub use crate::window::Theme;
 
@@ -435,9 +436,36 @@ pub trait WindowExtWayland {
     ///
     /// [`Ime::Commit`]: crate::event::Ime::Commit
     fn take_ime_delete_surrounding(&self) -> Option<ImeDeleteSurrounding>;
+
+    /// Activates this existing window with an activation token obtained elsewhere, e.g. the
+    /// launcher's startup-notification token (`XDG_ACTIVATION_TOKEN`), and consumes the token.
+    ///
+    /// Unlike [`WindowAttributesExtStartupNotify::with_activation_token`], which activates the
+    /// new surface before its first commit, this lets the application decide which window
+    /// receives the token after the window has been created, e.g. only once it could be
+    /// rendered to. Tokens are single-use: pass the launcher's token to one window, once.
+    ///
+    /// Sends `xdg_activation_v1.activate` with the window's surface on the event loop's own
+    /// connection and activation global. The compositor decides whether to follow it, and may
+    /// ignore unknown, expired or unwanted tokens without any error. Winit does not log the token.
+    ///
+    /// Returns [`NotSupportedError`] on X11, or when the compositor does not offer
+    /// `xdg_activation_v1`; the token is dropped unused then.
+    ///
+    /// [`WindowAttributesExtStartupNotify::with_activation_token`]: crate::platform::startup_notify::WindowAttributesExtStartupNotify::with_activation_token
+    fn activate_with_token(&self, token: ActivationToken) -> Result<(), NotSupportedError>;
 }
 
 impl WindowExtWayland for Window {
+    fn activate_with_token(&self, token: ActivationToken) -> Result<(), NotSupportedError> {
+        match &self.window {
+            #[cfg(x11_platform)]
+            crate::platform_impl::Window::X(_) => Err(NotSupportedError::new()),
+            #[cfg(wayland_platform)]
+            crate::platform_impl::Window::Wayland(window) => window.activate_with_token(token),
+        }
+    }
+
     fn set_ime_surrounding_text_with_change_cause(
         &self,
         text: &str,
