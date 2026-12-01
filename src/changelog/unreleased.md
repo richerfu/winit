@@ -56,3 +56,10 @@ changelog entry.
   part of `wayland`. Without it, `Window::set_blur` and `WindowAttributes::with_blur` do nothing on
   Wayland. The implicit `wayland-protocols-plasma` feature has been removed; enable
   `wayland-kde-blur` instead.
+
+### Fixed
+
+- On Wayland, a window whose frame callback never arrives no longer stops redrawing for good: once
+  the callback has been pending for a second on a window that had input, focus or a configure
+  since, `RedrawRequested` goes ahead without it. A window that is hidden or suspended keeps
+  waiting.
