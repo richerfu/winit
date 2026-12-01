@@ -35,6 +35,32 @@ jobs:
           echo 'To check for a diff, run `typos`'
           echo 'You can find typos here: https://crates.io/crates/typos'
 
+  kde-blur-opt-in:
+    name: Check that the KDE blur protocol is opt-in
+    runs-on: ubuntu-latest
+    steps:
+    - uses: taiki-e/checkout-action@v1
+    - uses: dtolnay/rust-toolchain@stable
+    - name: Only `wayland-kde-blur` brings in wayland-protocols-plasma
+      # The protocol XML in wayland-protocols-plasma is LGPL-2.1-or-later.
+      run: |
+        set -eu
+        plasma() {
+          tree=$(cargo tree -e normal,build --target x86_64-unknown-linux-gnu --prefix none "$@") \
+            || { echo "cargo tree $* failed"; exit 2; }
+          printf '%s\n' "$tree" | grep -q '^wayland-protocols-plasma '
+        }
+        others=$(cargo metadata --format-version 1 --no-deps \
+          | jq -r '[.packages[] | select(.name == "winit") | .features | keys[]
+                    | select(. != "default" and . != "wayland-kde-blur")] | join(",")')
+        if plasma; then echo 'the default features bring in wayland-protocols-plasma'; exit 1; fi
+        if plasma --features="$others"; then
+          echo "one of $others brings in wayland-protocols-plasma"; exit 1
+        fi
+        if ! plasma --no-default-features --features=wayland-kde-blur; then
+          echo 'wayland-kde-blur does not bring in wayland-protocols-plasma'; exit 1
+        fi
+
   tests:
     name: Test ${{ matrix.toolchain }} ${{ matrix.platform.name }}
     runs-on: ${{ matrix.platform.os }}
@@ -53,6 +79,7 @@ jobs:
           - { name: 'Linux 64bit',        target: x86_64-unknown-linux-gnu, os: ubuntu-latest,   }
           - { name: 'X11',                target: x86_64-unknown-linux-gnu, os: ubuntu-latest, options: '--no-default-features --features=x11' }
           - { name: 'Wayland',            target: x86_64-unknown-linux-gnu, os: ubuntu-latest, options: '--no-default-features --features=wayland,wayland-dlopen' }
+          - { name: 'Wayland KDE blur',   target: x86_64-unknown-linux-gnu, os: ubuntu-latest, options: '--features=wayland-kde-blur' }
           - { name: 'Android',            target: aarch64-linux-android,    os: ubuntu-latest, options: '--package=winit --features=android-native-activity', cmd: 'apk --' }
           - { name: 'Redox OS',           target: x86_64-unknown-redox,     os: ubuntu-latest,   }
           - { name: 'macOS',              target: x86_64-apple-darwin,      os: macos-latest,    }
@@ -60,6 +87,13 @@ jobs:
           - { name: 'iOS Aarch64',        target: aarch64-apple-ios,        os: macos-latest,    }
           - { name: 'web',                target: wasm32-unknown-unknown,   os: ubuntu-latest,   }
         exclude:
+          # Rust 1.100 no longer ships host tools for i686-pc-windows-gnu, so the
+          # stable-i686-pc-windows-gnu and nightly toolchains can't be installed. 1.70.0 still
+          # covers the target.
+          - toolchain: stable
+            platform: { name: 'Windows 32bit GNU' }
+          - toolchain: nightly
+            platform: { name: 'Windows 32bit GNU' }
           # Android is tested on stable-3
           - toolchain: '1.70.0'
             platform: { name: 'Android', target: aarch64-linux-android, os: ubuntu-latest, options: '--package=winit --features=android-native-activity', cmd: 'apk --' }
@@ -107,6 +141,10 @@ jobs:
 
     - name: Generate lockfile
       # Also updates the crates.io index
+      env:
+        # This step runs with the runner's cargo, before the matrix toolchain is installed.
+        # On the 1.70.0 jobs, it picks dependency versions whose `rust-version` allows 1.70.0.
+        CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: ${{ matrix.toolchain == '1.70.0' && 'fallback' || 'allow' }}
       run: |
            cargo generate-lockfile
            cargo update -p ahash --precise 0.8.7
@@ -115,9 +153,13 @@ jobs:
            cargo update -p objc2-encode --precise 4.0.3
            cargo update -p orbclient --precise 0.3.47
            cargo update -p image --precise 0.25.0
-           cargo update -p gethostname@1.1.0 --precise 1.0.2
+           cargo update -p gethostname@1 --precise 1.0.2
            cargo update -p unicode-ident --precise 1.0.10
-           cargo update -p syn --precise 2.0.114
+           cargo update -p serde --precise 1.0.228
+           cargo update -p foreign-types-macros --precise 0.2.3
+           cargo update -p tracing-web --precise 0.1.3
+           cargo update -p wasm-bindgen -p wasm-bindgen-futures -p js-sys -p web-sys
+           cargo update -p syn@2 --precise 2.0.114
 
     - name: Install GCC Multilib
       if: (matrix.platform.os == 'ubuntu-latest') && contains(matrix.platform.target, 'i686')
