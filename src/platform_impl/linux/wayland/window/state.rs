@@ -390,9 +390,14 @@ impl WindowState {
         self.frame_callback_requested_at = None;
     }
 
-    /// The window had input, focus or a configure: the compositor is showing it to the user.
+    /// The window had input, focus or a configure: the compositor is showing it to the user,
+    /// unless its last configure says it is suspended (minimized, on another workspace).
     pub fn note_activity(&mut self) {
-        if self.frame_callback_state == FrameCallbackState::Requested {
+        let suspended = self
+            .last_configure
+            .as_ref()
+            .is_some_and(|configure| configure.state.contains(XdgWindowState::SUSPENDED));
+        if self.frame_callback_state == FrameCallbackState::Requested && !suspended {
             self.active_since_frame_request = true;
         }
     }

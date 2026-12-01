@@ -492,8 +492,18 @@ impl<T: 'static> EventLoop<T> {
                 })
             },
             |this, event, delete| {
-                if let Event::WindowEvent { window_id, .. } = &event {
-                    active_windows.push(window_id.0);
+                // An event that says the window is going away (focus or pointer leaving it, an
+                // occlusion) is no sign that the compositor shows it.
+                if let Event::WindowEvent { window_id, event } = &event {
+                    if !matches!(
+                        event,
+                        WindowEvent::Focused(false)
+                            | WindowEvent::CursorLeft { .. }
+                            | WindowEvent::Occluded(true)
+                            | WindowEvent::Destroyed
+                    ) {
+                        active_windows.push(window_id.0);
+                    }
                 }
                 // Attach deletion only to the actual commit callback.
                 if let Event::WindowEvent { window_id, event: WindowEvent::Ime(Ime::Commit(_)) } =
