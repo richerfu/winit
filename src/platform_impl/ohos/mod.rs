@@ -1496,19 +1496,39 @@ impl<T: 'static> EventLoop<T> {
         if !self.window_target.p.exiting() {
             for (id, shared) in &windows {
                 let id = *id;
-                let tick = if user_turn {
+                if user_turn {
                     shared.frame.sync_delivery(&self.openharmony_app, id.into_raw() as i64);
-                    shared.frame.take_pending()
-                } else {
-                    fallback_tick == Some(id) && !shared.frame.healthy()
-                };
-                let redraw = {
+                }
+                let (redraw, display_id, pending_frame) = {
                     let mut state = shared.lock();
+                    let display_id = state.display_id;
+                    let wants_redraw = state.presentable() && state.redraw_pending;
+                    let (tick, pending_frame) = if !wants_redraw {
+                        if user_turn {
+                            shared.frame.defer_pending(Instant::now());
+                        }
+                        (false, None)
+                    } else if shared.frame.healthy() {
+                        if let Some(frame) = shared.frame.take_pending_for_redraw(Instant::now()) {
+                            (true, Some(frame))
+                        } else {
+                            shared.frame.request_frame();
+                            (false, None)
+                        }
+                    } else {
+                        (fallback_tick == Some(id), None)
+                    };
                     let WindowState { lifecycle, visible, minimized, redraw_pending, .. } =
                         &mut *state;
-                    lifecycle.take_redraw(tick, *visible, *minimized, redraw_pending)
+                    (
+                        lifecycle.take_redraw(tick, *visible, *minimized, redraw_pending),
+                        display_id,
+                        pending_frame,
+                    )
                 };
                 if redraw {
+                    let vsync_ts = pending_frame.map_or(0, |f| f.vsync_timestamp_ns);
+                    shared.frame.begin_redraw(vsync_ts, || monitor::refresh_rate_hz(display_id));
                     self.emit_window_event(id, event::WindowEvent::RedrawRequested, event_handler);
                     let mut state = shared.lock();
                     if state.presentable() && state.resize_settle.active(Instant::now()) {
@@ -1528,6 +1548,19 @@ impl<T: 'static> EventLoop<T> {
             return;
         }
         self.wait_started = Instant::now();
+        let mut boost_deadline: Option<Instant> = None;
+        for (_, shared) in &windows {
+            let display_id = shared.lock().display_id;
+            if let Some(deadline) = shared
+                .frame
+                .refresh_boost_cooldown(self.wait_started, || monitor::refresh_rate_hz(display_id))
+            {
+                boost_deadline = Some(match boost_deadline {
+                    Some(current) => current.min(deadline),
+                    None => deadline,
+                });
+            }
+        }
         let presentable = windows.into_iter().find(|(_, shared)| shared.lock().presentable());
         use control_flow::{control_flow_action, Action, ControlFlow as Policy};
         let flow = match self.window_target.p.control_flow() {
@@ -1536,8 +1569,14 @@ impl<T: 'static> EventLoop<T> {
             ControlFlow::Poll => Policy::Poll,
         };
         match control_flow_action(flow, self.wait_started, presentable.is_some()) {
-            Action::Wait => self.timer.set_deadline(None),
-            Action::Deadline(deadline) => self.timer.set_deadline(Some(deadline)),
+            Action::Wait => self.timer.set_deadline(boost_deadline),
+            Action::Deadline(deadline) => {
+                let target = match boost_deadline {
+                    Some(boost) => deadline.min(boost),
+                    None => deadline,
+                };
+                self.timer.set_deadline(Some(target));
+            },
             Action::Wake => {
                 self.timer.set_deadline(None);
                 self.window_target.p.main_wake.notify();
@@ -1644,7 +1683,10 @@ impl<T: 'static> EventLoop<T> {
             MainEvent::Input(input_event) => self.handle_input_event(&input_event, event_handler),
             MainEvent::Create | MainEvent::WindowCreate | MainEvent::SaveState(_) => {},
             MainEvent::UserEvent => {},
-            MainEvent::SubWindowSurfaceCreate(_) => {
+            MainEvent::SubWindowSurfaceCreate(sub_id) => {
+                self.window_target.p.shared.frame.attach_surface(
+                    self.openharmony_app.native_window_for(sub_id).map(|w| w.raw()),
+                );
                 {
                     let mut state = self.window_target.p.shared.lock();
                     state.lifecycle.surface_created();
@@ -1684,6 +1726,7 @@ impl<T: 'static> EventLoop<T> {
             },
             MainEvent::SubWindowRedraw { .. } => {},
             MainEvent::SubWindowSurfaceDestroy(_) => {
+                self.window_target.p.shared.frame.detach_surface();
                 let destroyed = {
                     let mut state = self.window_target.p.shared.lock();
                     let events = state.lifecycle.surface_destroyed();
@@ -1721,6 +1764,11 @@ impl<T: 'static> EventLoop<T> {
     {
         let uri = self.openharmony_app.take_initial_want_uri();
         let parameters = self.openharmony_app.take_want_parameters();
+        self.window_target.p.shared.frame.attach_surface(
+            self.openharmony_app
+                .native_window_for(self.current_window.into_raw() as i64)
+                .map(|w| w.raw()),
+        );
         {
             let mut state = self.window_target.p.shared.lock();
             state.lifecycle.surface_created();
@@ -1793,6 +1841,7 @@ impl<T: 'static> EventLoop<T> {
             shared.sync_active(&state);
             shared.geometry.cancel();
             drop(state);
+            shared.frame.detach_surface();
             self.clear_window_input(id);
         }
         self.suspend(event_handler);

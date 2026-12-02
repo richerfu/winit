@@ -131,7 +131,9 @@ napi-ohos = "=1.2.0"
 ohos-display-sys = { version = "0.1.4", features = ["api-14"] }
 ohos-fileshare-binding = "0.2.4"
 ohos-fileuri-binding = "0.1"
-ohos-vsync-binding = "0.3"
+ohos-native-window-binding = { version = "0.3.5", features = ["api-13"] }
+ohos-qos-binding = "0.2"
+ohos-vsync-binding = { version = "0.3.2", features = ["api-20"] }
 ohos-window-manager-binding = { version = "0.1.2", features = ["api-22"] }
 openharmony-ability = { version = "1.0.0-beta.5", features = ["keyboard", "mouse", "drag", "stylus"] }
 openharmony-ability-derive = "1.0.0-beta.5"

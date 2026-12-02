@@ -158,3 +158,27 @@ pub(crate) fn primary() -> Option<MonitorHandle> {
     let (id, monitors) = cached();
     monitors.iter().find(|m| m.native_id() == id).cloned().or_else(|| monitors.into_iter().next())
 }
+
+/// Returns the cached refresh rate in Hz for `display_id` (falling back to the primary display,
+/// or 60 Hz if unknown), without cloning monitor metadata.
+pub(crate) fn refresh_rate_hz(display_id: Option<u64>) -> u32 {
+    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
+    if cache.as_ref().map_or(true, |(time, _, _)| time.elapsed().as_millis() >= 5000) {
+        let mut default_id = 0;
+        unsafe {
+            ohos_display_sys::OH_NativeDisplayManager_GetDefaultDisplayId(&mut default_id);
+        }
+        let monitors = query();
+        *cache = Some((Instant::now(), default_id, monitors));
+    }
+    let Some((_, default_id, monitors)) = cache.as_ref() else {
+        return 60;
+    };
+    let target = display_id.unwrap_or(*default_id);
+    monitors
+        .iter()
+        .find(|m| m.native_id() == target)
+        .or_else(|| monitors.iter().find(|m| m.native_id() == *default_id))
+        .or_else(|| monitors.front())
+        .map_or(60, |m| m.rate.max(60))
+}
