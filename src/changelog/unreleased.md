@@ -42,6 +42,8 @@ changelog entry.
 
 ### Added
 
+- On Wayland, add `WindowExtWayland::activate_with_token`, which activates an existing window
+  with an activation token obtained elsewhere (e.g. the launcher's), consuming it.
 - On Wayland, report `HoveredFile`, `HoveredFileCancelled` and `DroppedFile` for files dragged
   onto a window, through a `wl_data_device` bound for each seat.
 - On Wayland, add `ActiveEventLoopExtWayland::clipboard` and `platform::wayland::Clipboard`, which
