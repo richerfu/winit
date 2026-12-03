@@ -1,6 +1,10 @@
 use openharmony_ability::xcomponent::KeyCode as Keycode;
+use smol_str::SmolStr;
 
-use crate::keyboard::{Key, KeyCode, KeyLocation, NamedKey, NativeKey, NativeKeyCode, PhysicalKey};
+use crate::event::ElementState;
+use crate::keyboard::{
+    Key, KeyCode, KeyLocation, ModifiersState, NamedKey, NativeKey, NativeKeyCode, PhysicalKey,
+};
 
 pub fn to_physical_key(keycode: Keycode) -> PhysicalKey {
     PhysicalKey::Code(match keycode {
@@ -375,6 +379,143 @@ pub fn to_location(keycode: Keycode) -> KeyLocation {
     }
 }
 
+pub fn printable_key_pair(keycode: Keycode) -> Option<(char, char)> {
+    use openharmony_ability::xcomponent::KeyCode::*;
+
+    Some(match keycode {
+        Key0 => ('0', ')'),
+        Key1 => ('1', '!'),
+        Key2 => ('2', '@'),
+        Key3 => ('3', '#'),
+        Key4 => ('4', '$'),
+        Key5 => ('5', '%'),
+        Key6 => ('6', '^'),
+        Key7 => ('7', '&'),
+        Key8 => ('8', '*'),
+        Key9 => ('9', '('),
+        Minus => ('-', '_'),
+        Equals => ('=', '+'),
+        LeftBracket => ('[', '{'),
+        RightBracket => (']', '}'),
+        Backslash => ('\\', '|'),
+        Semicolon => (';', ':'),
+        Apostrophe => ('\'', '"'),
+        Comma => (',', '<'),
+        Period => ('.', '>'),
+        Slash => ('/', '?'),
+        Grave => ('`', '~'),
+        _ => return None,
+    })
+}
+
+pub fn keypad_navigation(keycode: Keycode, num_lock: bool, shift: bool) -> Option<NamedKey> {
+    use openharmony_ability::xcomponent::KeyCode::*;
+
+    if num_lock && !shift {
+        return None;
+    }
+    Some(match keycode {
+        Numpad0 => NamedKey::Insert,
+        Numpad1 => NamedKey::End,
+        Numpad2 => NamedKey::ArrowDown,
+        Numpad3 => NamedKey::PageDown,
+        Numpad4 => NamedKey::ArrowLeft,
+        Numpad5 => NamedKey::Clear,
+        Numpad6 => NamedKey::ArrowRight,
+        Numpad7 => NamedKey::Home,
+        Numpad8 => NamedKey::ArrowUp,
+        Numpad9 => NamedKey::PageUp,
+        NumpadDot => NamedKey::Delete,
+        _ => return None,
+    })
+}
+
+/// Resolves `KeyEvent::logical_key` from the OHOS keycode, optional system `unicode`, and active
+/// modifier / lock state.
+///
+/// OpenHarmony ArkUI frequently reports `unicode == 0` or an unshifted ASCII character even while
+/// `Shift` or `CapsLock` is active. Normalize ASCII letters and known US shifted punctuation pairs
+/// without altering non-US layout characters reported via `unicode`.
+pub fn resolve_logical_key(
+    keycode: Keycode,
+    unicode: Option<char>,
+    shift: bool,
+    caps_lock: bool,
+    num_lock: bool,
+) -> Key {
+    if let Some(nav) = keypad_navigation(keycode, num_lock, shift) {
+        return Key::Named(nav);
+    }
+
+    if let Some(ch) = unicode.filter(|ch| !ch.is_control()) {
+        let normalized = if ch.is_ascii_alphabetic() {
+            if shift ^ caps_lock {
+                ch.to_ascii_uppercase()
+            } else {
+                ch.to_ascii_lowercase()
+            }
+        } else if let Some((plain, shifted)) =
+            printable_key_pair(keycode).filter(|&(plain, shifted)| ch == plain || ch == shifted)
+        {
+            if shift {
+                shifted
+            } else {
+                plain
+            }
+        } else {
+            ch
+        };
+        let mut buf = [0u8; 4];
+        return Key::Character(SmolStr::new(normalized.encode_utf8(&mut buf)));
+    }
+
+    if let Some((plain, shifted)) = printable_key_pair(keycode) {
+        let ch = if shift { shifted } else { plain };
+        let mut buf = [0u8; 4];
+        return Key::Character(SmolStr::new(ch.encode_utf8(&mut buf)));
+    }
+
+    let base = to_logical(keycode);
+    if let Key::Character(ref s) = base {
+        let mut chars = s.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            if ch.is_ascii_alphabetic() {
+                let ch = if shift ^ caps_lock {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch.to_ascii_lowercase()
+                };
+                let mut buf = [0u8; 4];
+                return Key::Character(SmolStr::new(ch.encode_utf8(&mut buf)));
+            }
+        }
+    }
+    base
+}
+
+/// Resolves `KeyEvent::text` from the resolved `logical_key`, press state, and active modifiers.
+pub fn resolve_key_text(
+    logical_key: &Key,
+    state: ElementState,
+    modifiers: ModifiersState,
+    unicode: Option<char>,
+) -> Option<SmolStr> {
+    if !state.is_pressed() {
+        return None;
+    }
+    if modifiers.control_key() || modifiers.super_key() {
+        return None;
+    }
+    if modifiers.alt_key() && !unicode.is_some_and(|ch| !ch.is_ascii() && !ch.is_control()) {
+        return None;
+    }
+    match logical_key {
+        Key::Character(text) => Some(text.clone()),
+        Key::Named(NamedKey::Space) => Some(SmolStr::new(" ")),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,6 +525,82 @@ mod tests {
         assert_eq!(
             to_physical_key(Keycode::Fn),
             PhysicalKey::Unidentified(NativeKeyCode::Ohos(Keycode::Fn.into()))
+        );
+    }
+
+    #[test]
+    fn resolves_shifted_and_capslock_characters() {
+        assert_eq!(
+            resolve_logical_key(Keycode::A, None, false, false, true),
+            Key::Character("a".into())
+        );
+        assert_eq!(
+            resolve_logical_key(Keycode::A, Some('a'), true, false, true),
+            Key::Character("A".into())
+        );
+        assert_eq!(
+            resolve_logical_key(Keycode::A, Some('a'), false, true, true),
+            Key::Character("A".into())
+        );
+        assert_eq!(
+            resolve_logical_key(Keycode::A, Some('A'), true, true, true),
+            Key::Character("a".into())
+        );
+        assert_eq!(
+            resolve_logical_key(Keycode::Key9, None, true, false, true),
+            Key::Character("(".into())
+        );
+        assert_eq!(
+            resolve_logical_key(Keycode::Key9, Some('9'), true, false, true),
+            Key::Character("(".into())
+        );
+        assert_eq!(
+            resolve_logical_key(Keycode::LeftBracket, Some('['), true, false, true),
+            Key::Character("{".into())
+        );
+        assert_eq!(
+            resolve_logical_key(Keycode::Apostrophe, None, true, false, true),
+            Key::Character("\"".into())
+        );
+        // Preserve non-US characters provided by the system unicode field.
+        assert_eq!(
+            resolve_logical_key(Keycode::Semicolon, Some('ö'), false, false, true),
+            Key::Character("ö".into())
+        );
+    }
+
+    #[test]
+    fn resolves_keypad_navigation_and_shortcut_text() {
+        assert_eq!(
+            resolve_logical_key(Keycode::Numpad4, Some('4'), false, false, false),
+            Key::Named(NamedKey::ArrowLeft)
+        );
+        assert_eq!(
+            resolve_logical_key(Keycode::Numpad4, Some('4'), true, false, true),
+            Key::Named(NamedKey::ArrowLeft)
+        );
+        assert_eq!(
+            resolve_logical_key(Keycode::Numpad4, Some('4'), false, false, true),
+            Key::Character("4".into())
+        );
+
+        let key = Key::Character("c".into());
+        assert_eq!(
+            resolve_key_text(&key, ElementState::Pressed, ModifiersState::CONTROL, Some('c')),
+            None
+        );
+        assert_eq!(
+            resolve_key_text(&key, ElementState::Pressed, ModifiersState::SHIFT, Some('C')),
+            Some(SmolStr::new("c"))
+        );
+        assert_eq!(
+            resolve_key_text(
+                &Key::Character("€".into()),
+                ElementState::Pressed,
+                ModifiersState::ALT,
+                Some('€'),
+            ),
+            Some(SmolStr::new("€"))
         );
     }
 }

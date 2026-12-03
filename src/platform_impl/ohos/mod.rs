@@ -33,7 +33,7 @@ use crate::event::{
     MouseScrollDelta, RawKeyEvent, StartCause, Touch, TouchPhase,
 };
 use crate::event_loop::{self, ControlFlow, DeviceEvents};
-use crate::keyboard::{Key, ModifiersKeys, ModifiersState, NamedKey};
+use crate::keyboard::{Key, ModifiersKeys, ModifiersState};
 use crate::platform::pump_events::PumpStatus;
 use crate::platform_impl::Fullscreen;
 use crate::window::{
@@ -144,7 +144,7 @@ impl DeviceId {
 const GLOBAL_WINDOW: WindowId = WindowId::from_raw(0);
 static EVENT_LOOP_CREATED: AtomicBool = AtomicBool::new(false);
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct InputState {
     pressed_fingers: HashSet<i32>,
     last_pointer: Option<openharmony_ability::PointerInputData>,
@@ -153,6 +153,26 @@ struct InputState {
     last_mouse_position: Option<PhysicalPosition<f64>>,
     modifiers: ModifiersState,
     modifier_keys: ModifiersKeys,
+    caps_lock: bool,
+    num_lock: bool,
+    pressed_keys: Vec<Keycode>,
+}
+
+impl Default for InputState {
+    fn default() -> Self {
+        Self {
+            pressed_fingers: HashSet::new(),
+            last_pointer: None,
+            pen_metadata: None,
+            mouse_inside: false,
+            last_mouse_position: None,
+            modifiers: ModifiersState::empty(),
+            modifier_keys: ModifiersKeys::empty(),
+            caps_lock: false,
+            num_lock: true,
+            pressed_keys: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -199,6 +219,7 @@ struct WindowState {
     visible: bool,
     theme: Option<Theme>,
     ime_allowed: bool,
+    ime_reattach_needed: bool,
     ime_purpose: ImePurpose,
     ime_cursor_area: Option<(Position, Size)>,
     ime_surrounding_text: Option<(String, usize, usize)>,
@@ -261,6 +282,7 @@ impl SharedWindowState {
                 visible,
                 theme: theme(app.config().color_mode),
                 ime_allowed: false,
+                ime_reattach_needed: false,
                 ime_purpose: ImePurpose::Normal,
                 ime_cursor_area: None,
                 ime_surrounding_text: None,
@@ -618,10 +640,21 @@ impl<T: 'static> EventLoop<T> {
                 ImeEvent::EnterEvent(_) => self.emit_synthetic_key(Keycode::Enter, event_handler),
                 ImeEvent::ImeStatusEvent(status) => match status {
                     KeyboardStatus::Hide => {
-                        {
+                        let had_preedit = {
                             let mut state = self.window_target.p.shared.lock();
-                            state.ime_allowed = false;
+                            let had_preedit = state.ime_preedit_active;
+                            if state.ime_allowed {
+                                state.ime_reattach_needed = true;
+                            }
                             state.clear_ime_reset_state();
+                            had_preedit
+                        };
+                        if had_preedit {
+                            self.emit_window_event(
+                                self.current_window,
+                                event::WindowEvent::Ime(Ime::Preedit(String::new(), None)),
+                                event_handler,
+                            );
                         }
                         self.emit_window_event(
                             self.current_window,
@@ -630,6 +663,7 @@ impl<T: 'static> EventLoop<T> {
                         );
                     },
                     KeyboardStatus::Show => {
+                        self.window_target.p.shared.lock().ime_reattach_needed = false;
                         self.emit_window_event(
                             self.current_window,
                             event::WindowEvent::Ime(Ime::Enabled),
@@ -659,15 +693,30 @@ impl<T: 'static> EventLoop<T> {
             },
             ArkUiInputEvent::Key(key) => {
                 key.response.consume();
-                self.sync_key_modifiers(key, event_handler);
-                if key.ime_consumed {
-                    return;
-                }
                 let state = match key.action {
                     Action::Down => ElementState::Pressed,
                     Action::Up => ElementState::Released,
                     Action::Unknown => return,
                 };
+                self.sync_key_modifiers(key, state, event_handler);
+                if key.ime_consumed {
+                    return;
+                }
+                if state.is_pressed() {
+                    let window_id = self.current_window.into_raw() as i64;
+                    let should_reattach = {
+                        let mut state = self.window_target.p.shared.lock();
+                        if state.can_reset_ime() && state.focused && state.ime_reattach_needed {
+                            state.ime_reattach_needed = false;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_reattach && self.openharmony_app.is_text_input_ready_for(window_id) {
+                        show_ime_for(&self.openharmony_app, window_id, "on key input");
+                    }
+                }
                 self.emit_key_event_with_unicode(
                     key.code,
                     state,
@@ -1084,19 +1133,52 @@ impl<T: 'static> EventLoop<T> {
         );
     }
 
-    fn sync_key_modifiers<F>(&mut self, key: &KeyboardEventData, event_handler: &mut F)
-    where
+    fn sync_key_modifiers<F>(
+        &mut self,
+        key: &KeyboardEventData,
+        state: ElementState,
+        event_handler: &mut F,
+    ) where
         F: FnMut(event::Event<T>, &event_loop::ActiveEventLoop) + ?Sized,
     {
-        let Some(pressed) = &key.pressed_keys else {
-            return;
-        };
+        let held = self.input.pressed_keys.contains(&key.code);
+        if let Some(pressed) = &key.pressed_keys {
+            self.input.pressed_keys.clone_from(pressed);
+        }
+        match state {
+            ElementState::Pressed => {
+                if !self.input.pressed_keys.contains(&key.code) {
+                    self.input.pressed_keys.push(key.code);
+                }
+            },
+            ElementState::Released => {
+                self.input.pressed_keys.retain(|code| *code != key.code);
+            },
+        }
+        if key.code == Keycode::CapsLock && state.is_pressed() && !held {
+            self.input.caps_lock = !self.input.caps_lock;
+        }
+        if key.code == Keycode::NumLock && state.is_pressed() && !held {
+            self.input.num_lock = !self.input.num_lock;
+        }
+        if let Some(caps_lock) = key.caps_lock {
+            self.input.caps_lock = caps_lock;
+        }
+        if let Some(num_lock) = key.num_lock {
+            self.input.num_lock = num_lock;
+        }
+
         let before_state = self.input.modifiers;
         let before_keys = self.input.modifier_keys;
-        self.input.modifiers = ModifiersState::empty();
-        self.input.modifier_keys = ModifiersKeys::empty();
-        for code in pressed {
-            let _ = self.update_modifiers(*code, ElementState::Pressed);
+        if key.pressed_keys.is_some() {
+            self.input.modifiers = ModifiersState::empty();
+            self.input.modifier_keys = ModifiersKeys::empty();
+            let pressed = self.input.pressed_keys.clone();
+            for code in pressed {
+                let _ = self.update_modifiers(code, ElementState::Pressed);
+            }
+        } else {
+            let _ = self.update_modifiers(key.code, state);
         }
         if before_state != self.input.modifiers || before_keys != self.input.modifier_keys {
             self.emit_window_event(
@@ -1133,19 +1215,14 @@ impl<T: 'static> EventLoop<T> {
 
         let physical_key = keycodes::to_physical_key(keycode);
         let key_without_modifiers = keycodes::to_logical(keycode);
-        let logical_key = unicode.map_or_else(
-            || key_without_modifiers.clone(),
-            |ch| Key::Character(SmolStr::from(ch.encode_utf8(&mut [0; 4]))),
+        let logical_key = keycodes::resolve_logical_key(
+            keycode,
+            unicode,
+            self.input.modifiers.shift_key(),
+            self.input.caps_lock,
+            self.input.num_lock,
         );
-        let text = if state.is_pressed() {
-            match &logical_key {
-                Key::Character(text) => Some(text.clone()),
-                Key::Named(NamedKey::Space) => Some(SmolStr::new(" ")),
-                _ => None,
-            }
-        } else {
-            None
-        };
+        let text = keycodes::resolve_key_text(&logical_key, state, self.input.modifiers, unicode);
         if !is_synthetic {
             self.emit_device_event(
                 device_id,
@@ -1635,9 +1712,20 @@ impl<T: 'static> EventLoop<T> {
             MainEvent::AvoidAreaChange(_) => self.request_window_redraw(self.current_window),
             MainEvent::KeyboardEvent(_) => self.request_window_redraw(GLOBAL_WINDOW),
             MainEvent::TextInputReadyChanged { window_id, ready } => {
-                if ready && self.window_target.p.shared.lock().ime_allowed {
-                    if let Err(error) = self.openharmony_app.try_show_keyboard_for(window_id) {
-                        warn!("Cannot show OHOS keyboard after TextInputReadyChanged: {error}");
+                if ready {
+                    let allowed = self.window_target.p.shared.lock().can_reset_ime();
+                    if allowed {
+                        let attached = show_ime_for(
+                            &self.openharmony_app,
+                            window_id,
+                            "after TextInputReadyChanged",
+                        );
+                        self.window_target.p.shared.lock().ime_reattach_needed = !attached;
+                    }
+                } else {
+                    let mut state = self.window_target.p.shared.lock();
+                    if state.ime_allowed {
+                        state.ime_reattach_needed = true;
                     }
                 }
             },
@@ -1890,8 +1978,35 @@ impl<T: 'static> EventLoop<T> {
             if changed {
                 self.emit_window_event(id, event::WindowEvent::Focused(focused), event_handler);
             }
-            if !focused {
+            let shared = self.window_target.p.windows.lock().unwrap().get(&id).cloned();
+            let window_id = id.into_raw() as i64;
+            if focused {
+                let should_attach = shared
+                    .as_ref()
+                    .map(|shared| {
+                        let state = shared.lock();
+                        state.can_reset_ime() && (changed || state.ime_reattach_needed)
+                    })
+                    .unwrap_or(false);
+                if should_attach && self.openharmony_app.is_text_input_ready_for(window_id) {
+                    let attached =
+                        show_ime_for(&self.openharmony_app, window_id, "after focus gained");
+                    if let Some(shared) = shared.as_ref() {
+                        shared.lock().ime_reattach_needed = !attached;
+                    }
+                }
+            } else {
+                if changed {
+                    if let Some(shared) = shared.as_ref() {
+                        let mut state = shared.lock();
+                        if state.ime_allowed {
+                            state.ime_reattach_needed = true;
+                        }
+                    }
+                    self.openharmony_app.hide_keyboard_for(window_id);
+                }
                 let clear_mods = if id == self.current_window {
+                    self.input.pressed_keys.clear();
                     if !self.input.modifiers.is_empty() || !self.input.modifier_keys.is_empty() {
                         self.input.modifiers = ModifiersState::empty();
                         self.input.modifier_keys = ModifiersKeys::empty();
@@ -1900,6 +2015,7 @@ impl<T: 'static> EventLoop<T> {
                         false
                     }
                 } else if let Some(input) = self.input_states.get_mut(&id) {
+                    input.pressed_keys.clear();
                     if !input.modifiers.is_empty() || !input.modifier_keys.is_empty() {
                         input.modifiers = ModifiersState::empty();
                         input.modifier_keys = ModifiersKeys::empty();
@@ -2619,8 +2735,16 @@ impl Window {
         };
         drop(state);
         self.shared.lock().ime_cursor_area = Some((position, size));
-        if let Err(error) = self.app.update_ime_cursor_for(self.id.into_raw() as i64, rect) {
-            warn!("Cannot position OHOS IME: {error}");
+        let window_id = self.id.into_raw() as i64;
+        match self.app.with_ime_for(window_id, |ime| ime.try_update_cursor(rect)) {
+            Ok(Ok(())) => {},
+            Ok(Err(error)) => {
+                warn!("Cannot position OHOS IME: {error}");
+                if is_stale_ime_error(error.code()) {
+                    self.recover_stale_ime(window_id, "on set_ime_cursor_area");
+                }
+            },
+            Err(error) => warn!("Cannot position OHOS IME: {error}"),
         }
     }
 
@@ -2628,17 +2752,22 @@ impl Window {
         {
             let mut state = self.shared.lock();
             state.ime_allowed = allowed;
+            state.ime_reattach_needed = false;
             if !allowed {
                 state.clear_ime_reset_state();
             }
         }
         let window_id = self.id.into_raw() as i64;
         if allowed {
-            if let Err(error) = self.app.try_show_keyboard_for(window_id) {
-                warn!("Cannot show OHOS keyboard: {error}");
+            let attached = show_ime_for(&self.app, window_id, "on set_ime_allowed");
+            if !attached {
+                let mut state = self.shared.lock();
+                if state.ime_allowed {
+                    state.ime_reattach_needed = true;
+                }
             }
         } else {
-            self.app.hide_keyboard_for(window_id);
+            hide_ime_for(&self.app, window_id);
         }
     }
 
@@ -2649,10 +2778,19 @@ impl Window {
             ImePurpose::Password => InputType::VisiblePassword,
             _ => InputType::Text,
         };
-        if let Err(error) =
-            self.app.configure_ime_for(self.id.into_raw() as i64, EnterKey::Done, input_type)
+        let window_id = self.id.into_raw() as i64;
+        match self
+            .app
+            .with_ime_for(window_id, |ime| ime.try_update_configuration(EnterKey::Done, input_type))
         {
-            warn!("Cannot configure OHOS IME: {error}");
+            Ok(Ok(())) => {},
+            Ok(Err(error)) => {
+                warn!("Cannot configure OHOS IME: {error}");
+                if is_stale_ime_error(error.code()) {
+                    self.recover_stale_ime(window_id, "on set_ime_purpose");
+                }
+            },
+            Err(error) => warn!("Cannot configure OHOS IME: {error}"),
         }
     }
 
@@ -2682,6 +2820,7 @@ impl Window {
             warn!("Cannot reset OHOS IME: {error}");
             return false;
         }
+        configure_ime_key_consumption(&self.app, window_id);
         self.set_ime_purpose(purpose);
         if let Some((position, size)) = cursor_area {
             self.set_ime_cursor_area(position, size);
@@ -2719,15 +2858,36 @@ impl Window {
         let cursor_u16 = text[..end_cursor].encode_utf16().count();
         let anchor_u16 = text[..end_anchor].encode_utf16().count();
         self.shared.lock().ime_surrounding_text = Some((text.clone(), cursor, anchor));
-        let _ = self.app.update_ime_text_state_for(
-            self.id.into_raw() as i64,
-            openharmony_ability::ime::TextState {
-                text,
-                offset: 0,
-                selection: cursor_u16.min(anchor_u16)..cursor_u16.max(anchor_u16),
-                reversed: cursor_u16 < anchor_u16,
-            },
-        );
+        let window_id = self.id.into_raw() as i64;
+        let text_state = openharmony_ability::ime::TextState {
+            text,
+            offset: 0,
+            selection: cursor_u16.min(anchor_u16)..cursor_u16.max(anchor_u16),
+            reversed: cursor_u16 < anchor_u16,
+        };
+        if let Ok(Err(error)) =
+            self.app.with_ime_for(window_id, |ime| ime.try_update_text_state(text_state))
+        {
+            warn!("Cannot update OHOS IME text state: {error}");
+            if is_stale_ime_error(error.code()) {
+                self.recover_stale_ime(window_id, "on set_ime_surrounding_text");
+            }
+        }
+    }
+
+    fn recover_stale_ime(&self, window_id: i64, context: &str) {
+        let should_attach = {
+            let mut state = self.shared.lock();
+            if state.ime_allowed {
+                state.ime_reattach_needed = true;
+            }
+            state.can_reset_ime() && state.focused
+        };
+        if !should_attach || !self.app.is_text_input_ready_for(window_id) {
+            return;
+        }
+        let attached = attach_ime_for(&self.app, window_id, context);
+        self.shared.lock().ime_reattach_needed = !attached;
     }
 
     pub fn focus_window(&self) {
@@ -3072,6 +3232,56 @@ impl Drop for Window {
 
 fn physical_size(width: i32, height: i32) -> PhysicalSize<u32> {
     PhysicalSize::new(nonnegative_u32(width), nonnegative_u32(height))
+}
+
+fn is_stale_ime_error(code: u32) -> bool {
+    // 12800009 = IME_ERR_DETACHED, 12800016 = IME_ERR_CLIENT_NOT_EDITABLE
+    matches!(code, 12_800_009 | 12_800_016)
+}
+
+fn configure_ime_key_consumption(app: &OpenHarmonyApp, window_id: i64) {
+    if openharmony_ability::version::sdk_api_version() >= 26 {
+        if let Err(error) = app.with_ime_for(window_id, |ime| {
+            ime.set_consume_key_events(true);
+        }) {
+            warn!("Cannot configure OHOS IME key consumption: {error}");
+        }
+    }
+}
+
+fn attach_ime_for(app: &OpenHarmonyApp, window_id: i64, context: &str) -> bool {
+    let _ = app.set_text_input_active_for(window_id, true);
+    configure_ime_key_consumption(app, window_id);
+    if let Err(error) = app.try_attach_ime_for(window_id) {
+        warn!("Cannot attach OHOS IME {context}: {error}");
+        return false;
+    }
+    true
+}
+
+fn show_ime_for(app: &OpenHarmonyApp, window_id: i64, context: &str) -> bool {
+    if !attach_ime_for(app, window_id, context) {
+        return false;
+    }
+    match app.with_ime_for(window_id, |ime| ime.try_show_keyboard()) {
+        Ok(Ok(())) => true,
+        Ok(Err(error)) => {
+            warn!("Cannot show OHOS keyboard {context}: {error}");
+            false
+        },
+        Err(error) => {
+            warn!("Cannot show OHOS keyboard {context}: {error}");
+            false
+        },
+    }
+}
+
+fn hide_ime_for(app: &OpenHarmonyApp, window_id: i64) {
+    let _ = app.set_text_input_active_for(window_id, false);
+    app.hide_keyboard_for(window_id);
+    if let Err(error) = app.try_detach_ime_for(window_id) {
+        warn!("Cannot detach OHOS IME for window {window_id}: {error}");
+    }
 }
 
 fn scale_factor(app: &OpenHarmonyApp) -> f64 {

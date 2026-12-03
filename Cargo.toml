@@ -135,7 +135,7 @@ ohos-native-window-binding = { version = "0.3.5", features = ["api-13"] }
 ohos-qos-binding = "0.2"
 ohos-vsync-binding = { version = "0.3.2", features = ["api-20"] }
 ohos-window-manager-binding = { version = "0.1.2", features = ["api-22"] }
-openharmony-ability = { version = "1.0.0-beta.5", features = ["keyboard", "mouse", "drag", "stylus"] }
+openharmony-ability = { version = "1.0.0-beta.5", features = ["keyboard", "mouse", "drag", "stylus", "api-26"] }
 openharmony-ability-derive = "1.0.0-beta.5"
 openharmony-ability-plugin-accessibility = { version = "1.0.0-beta.5", optional = true }
 openharmony-ability-plugin-app-control = "1.0.0-beta.5"
