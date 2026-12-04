@@ -1942,6 +1942,20 @@ impl<T: 'static> EventLoop<T> {
         if !self.resumed {
             self.resumed = true;
             event_handler(event::Event::Resumed, &self.window_target);
+
+            // OHOS can deliver the window focus event before the application has
+            // created its window integration (e.g. egui-winit) during startup.
+            // That integration then starts out unfocused and never learns about
+            // the focus it already has. Re-emit the current focus so keyboard
+            // and caret handling observe it.
+            let focused = self.window_target.p.shared.lock().focused;
+            if focused {
+                self.emit_window_event(
+                    self.current_window,
+                    event::WindowEvent::Focused(true),
+                    event_handler,
+                );
+            }
         }
     }
 
