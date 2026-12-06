@@ -1948,8 +1948,10 @@ impl<T: 'static> EventLoop<T> {
             // That integration then starts out unfocused and never learns about
             // the focus it already has. Re-emit the current focus so keyboard
             // and caret handling observe it.
-            let focused = self.window_target.p.shared.lock().focused;
-            if focused {
+            if !self.window_target.p.exiting()
+                && self.window_target.p.root_claimed.load(Ordering::Acquire)
+                && self.window_target.p.shared.lock().focused
+            {
                 self.emit_window_event(
                     self.current_window,
                     event::WindowEvent::Focused(true),
