@@ -63,13 +63,13 @@ wayland = [
     "wayland-client",
     "wayland-backend",
     "wayland-protocols",
-    "wayland-protocols-plasma",
     "sctk",
     "ahash",
     "memmap2",
     "percent-encoding",
 ]
 wayland-dlopen = ["wayland-backend/dlopen"]
+wayland-kde-blur = ["wayland", "dep:wayland-protocols-plasma"]
 wayland-csd-adwaita = ["sctk-adwaita", "sctk-adwaita/ab_glyph"]
 wayland-csd-adwaita-crossfont = ["sctk-adwaita", "sctk-adwaita/crossfont"]
 wayland-csd-adwaita-notitle = ["sctk-adwaita"]
@@ -128,13 +128,16 @@ futures-channel = "0.3"
 futures-executor = { version = "0.3", features = ["thread-pool"] }
 libc = "0.2.64"
 napi-ohos = "=1.2.0"
+# Ability beta.5 shares UdmfData and PixelMapNativeHandle from the 0.0.8 bindings
+# with ArkUI and the window manager. Later patch releases use incompatible types.
+ohos-arkui-binding = { version = "=0.6.2", default-features = false }
 ohos-display-sys = { version = "0.1.4", features = ["api-14"] }
 ohos-fileshare-binding = "0.2.4"
 ohos-fileuri-binding = "0.1"
 ohos-native-window-binding = { version = "0.3.5", features = ["api-13"] }
 ohos-qos-binding = "0.2"
 ohos-vsync-binding = { version = "0.3.2", features = ["api-20"] }
-ohos-window-manager-binding = { version = "0.1.2", features = ["api-22"] }
+ohos-window-manager-binding = { version = "=0.1.2", features = ["api-22"] }
 openharmony-ability = { version = "1.0.0-beta.5", features = ["keyboard", "mouse", "drag", "stylus", "api-26"] }
 openharmony-ability-derive = "1.0.0-beta.5"
 openharmony-ability-plugin-accessibility = { version = "1.0.0-beta.5", optional = true }
@@ -147,7 +150,8 @@ openharmony-ability-plugin-permission = "1.0.0-beta.5"
 openharmony-ability-plugin-process = { version = "1.0.0-beta.5", optional = true }
 openharmony-ability-plugin-system-state = { version = "1.0.0-beta.5", optional = true }
 openharmony-ability-plugin-url = "1.0.0-beta.5"
-openharmony-ability-plugin-window = "1.0.0-beta.5"
+# show_window_menu uses beta.5's anchored window prompts.
+openharmony-ability-plugin-window = "=1.0.0-beta.5"
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = "0.6.0"
