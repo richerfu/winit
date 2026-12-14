@@ -27,6 +27,7 @@ use openharmony_ability::{
 use smol_str::SmolStr;
 use tracing::{trace, warn};
 
+use super::callback_guard::{lock_recovering, run_callback_guarded};
 use crate::cursor::{Cursor, CustomCursor, CustomCursorSource};
 use crate::error::{self, EventLoopError};
 use crate::event::{
@@ -41,7 +42,6 @@ use crate::window::{
     self, CursorGrabMode, ImePurpose, ResizeDirection, Theme, WindowAttributes, WindowButtons,
     WindowLevel,
 };
-use super::callback_guard::{lock_recovering, run_callback_guarded};
 
 mod control_flow;
 mod cursor;
