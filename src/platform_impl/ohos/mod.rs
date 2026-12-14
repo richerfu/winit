@@ -41,6 +41,7 @@ use crate::window::{
     self, CursorGrabMode, ImePurpose, ResizeDirection, Theme, WindowAttributes, WindowButtons,
     WindowLevel,
 };
+use super::callback_guard::{lock_recovering, run_callback_guarded};
 
 mod control_flow;
 mod cursor;
@@ -562,36 +563,6 @@ impl SharedWindowState {
 
     fn lock(&self) -> MutexGuard<'_, WindowState> {
         lock_recovering(&self.inner)
-    }
-}
-
-/// Lock a mutex, recovering the value when a panic in the event callback poisoned it.
-///
-/// [`run_callback_guarded`] reports the panic and the loop keeps running, so the state a panic
-/// leaves behind stays in use: refusing to lock it would turn one bad callback into a dead
-/// window.
-fn lock_recovering<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Run one event callback turn, containing a panic instead of unwinding across the N-API
-/// boundary on the OHOS UI thread.
-///
-/// Returns `false` when the callback panicked, after logging its payload: the event loop
-/// discards that event and keeps delivering later ones. Returns `true` when the callback
-/// returned normally.
-fn run_callback_guarded<F: FnOnce()>(callback: F) -> bool {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback)) {
-        Ok(()) => true,
-        Err(payload) => {
-            let message = payload
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                .unwrap_or("a non-string panic payload");
-            warn!("OHOS event callback panicked: {message}");
-            false
-        },
     }
 }
 
@@ -4813,21 +4784,6 @@ fn start_cause(control_flow: ControlFlow, start: Instant) -> StartCause {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn input_callback_panic_is_contained() {
-        let mut calls = 0;
-        let contained = run_callback_guarded(|| {
-            calls += 1;
-            panic!("input callback exploded");
-        });
-        assert!(!contained, "a panicking callback is reported as contained");
-        assert_eq!(calls, 1, "the callback ran before it panicked");
-
-        let continued = run_callback_guarded(|| calls += 1);
-        assert!(continued, "a later callback still runs after a contained panic");
-        assert_eq!(calls, 2);
-    }
 
     #[test]
     fn physical_sizes_do_not_wrap_negative_values() {
