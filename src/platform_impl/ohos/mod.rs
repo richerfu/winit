@@ -180,6 +180,13 @@ impl ReleasedPointers {
     }
 }
 
+std::thread_local! {
+    /// Keeps the root window's OS close interceptor registered on the event-loop thread.
+    static ROOT_CLOSE_SUBSCRIPTION: std::cell::RefCell<
+        Option<plugins::window::WindowCloseSubscription>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
 #[derive(Debug)]
 struct InputState {
     /// Active touch contacts with their last reported location, so they can be cancelled.
@@ -195,6 +202,23 @@ struct InputState {
     num_lock: bool,
     pressed_keys: Vec<Keycode>,
     delivered_keys: Vec<(Keycode, Key)>,
+    // The IME claimed a hardware Enter (`ime_consumed = true`) but this
+    // platform does not deliver the confirm action back to the editor.
+    ime_enter_pending: bool,
+    ime_enter_seq: u64,
+    ime_enter_delivered_seq: u64,
+    ime_enter_last_event: Option<std::time::Instant>,
+    // While the IME owns text input, a printable key's layout character is
+    // held back until the key is released and delivered as an `Ime::Commit`,
+    // unless the IME committed text of its own first (see the ArkUI key arm).
+    ime_key_text_pending: Option<PendingImeKeyText>,
+}
+
+/// A layout character held back while the IME owns text input (#33).
+#[derive(Debug)]
+struct PendingImeKeyText {
+    keycode: Keycode,
+    text: char,
 }
 
 impl Default for InputState {
@@ -212,6 +236,11 @@ impl Default for InputState {
             num_lock: true,
             pressed_keys: Vec::new(),
             delivered_keys: Vec::new(),
+            ime_enter_pending: false,
+            ime_enter_seq: 0,
+            ime_enter_delivered_seq: 0,
+            ime_enter_last_event: None,
+            ime_key_text_pending: None,
         }
     }
 }
@@ -658,6 +687,21 @@ impl<T: 'static> EventLoop<T> {
         let main_wake = frame::main_wake(openharmony_app);
         let timer_wake = main_wake.clone();
 
+        // The system close button (and other OS close requests) reach the ability as
+        // `onPrepareToTerminate`/`windowWillClose`, which ask the window plugin to intercept
+        // the close and then terminate the ability anyway when nobody does. Keep the ability
+        // alive and replay the request as the root window's `CloseRequested`, so the app runs
+        // its own close workflow (such as the unsaved-changes prompt) and exits through
+        // `EventLoop::exit` once it accepts.
+        let close_wake = main_wake.clone();
+        let close_shared = shared.clone();
+        ROOT_CLOSE_SUBSCRIPTION.with(|subscription| {
+            *subscription.borrow_mut() = Some(plugins::window::on_window_close_requested(
+                GLOBAL_WINDOW.into_raw() as i64,
+                move || close_shared.request_close(&close_wake),
+            ));
+        });
+
         Ok(Self {
             timer: timer::Timer::new(move || timer_wake.notify()),
             openharmony_app: openharmony_app.clone(),
@@ -824,6 +868,16 @@ impl<T: 'static> EventLoop<T> {
                 match data {
                     ImeEvent::TextInputEvent(s) => {
                         self.window_target.p.shared.lock().ime_preedit_active = false;
+                        // The commit supersedes the layout character held back for
+                        // the key that produced it (#33): inserting both would
+                        // duplicate a converted character.
+                        self.input.ime_key_text_pending = None;
+                        // A committed newline is the IME's confirm action: do not
+                        // synthesize a second Enter for the pending key press.
+                        if s.text.contains('\n') {
+                            self.input.ime_enter_delivered_seq = self.input.ime_enter_seq;
+                            self.input.ime_enter_last_event = Some(std::time::Instant::now());
+                        }
                         self.emit_window_event(
                             self.current_window,
                             event::WindowEvent::Ime(Ime::Commit(s.text.clone())),
@@ -850,6 +904,11 @@ impl<T: 'static> EventLoop<T> {
                         );
                     },
                     ImeEvent::PreviewTextEvent { text, .. } => {
+                        // A composition owns the keys typed into it; a held layout
+                        // character must not be inserted beside the commit (#33).
+                        if !text.is_empty() {
+                            self.input.ime_key_text_pending = None;
+                        }
                         self.window_target.p.shared.lock().ime_preedit_active = !text.is_empty();
                         self.emit_window_event(
                             self.current_window,
@@ -925,7 +984,26 @@ impl<T: 'static> EventLoop<T> {
                         );
                     },
                     ImeEvent::EnterEvent(_) => {
-                        self.emit_synthetic_key(Keycode::Enter, event_handler)
+                        // The confirm action already arrived: a pending IME-claimed
+                        // key must not also be synthesized.
+                        self.input.ime_enter_delivered_seq = self.input.ime_enter_seq;
+                        self.input.ime_enter_last_event = Some(std::time::Instant::now());
+                        // The IME confirm action is a real user key press, not a
+                        // synthetic focus-related key (winit #3543). egui-winit
+                        // ignores *synthetic* presses, so marking this synthetic
+                        // made Enter unusable for text submission. On API >= 26 the
+                        // IME consumes the raw Enter event (`set_consume_key_events`),
+                        // so emitting it non-synthetic cannot duplicate the key.
+                        for state in [ElementState::Pressed, ElementState::Released] {
+                            self.emit_key_event(
+                                Keycode::Enter,
+                                state,
+                                DeviceId::dummy(),
+                                false,
+                                false,
+                                event_handler,
+                            );
+                        }
                     },
                     ImeEvent::ImeStatusEvent(status) => match status {
                         KeyboardStatus::Hide => {
@@ -985,6 +1063,45 @@ impl<T: 'static> EventLoop<T> {
                 self.emit_raw_key(device_id, key.code, state, event_handler);
                 let repeat = self.sync_key_modifiers(key, state, event_handler);
                 if key.ime_consumed {
+                    // With `set_consume_key_events(true)` the IME claims the
+                    // hardware Enter down, but this platform never delivers the
+                    // confirm action back to the editor (no `EnterEvent`, no
+                    // newline text), so a text prompt would stay unsubmitted
+                    // (#33). The matching up leaks through with
+                    // `ime_consumed = false`; remember the press and confirm it
+                    // there when the IME did not deliver it first.
+                    if state.is_pressed() && key.code == Keycode::Enter {
+                        self.input.ime_enter_pending = true;
+                        self.input.ime_enter_seq = self.input.ime_enter_seq.wrapping_add(1);
+                    }
+                    return;
+                }
+                if !state.is_pressed()
+                    && key.code == Keycode::Enter
+                    && self.input.ime_enter_pending
+                {
+                    self.input.ime_enter_pending = false;
+                    // The IME may deliver the confirm asynchronously, either
+                    // before or after this dispatch: only synthesize the press
+                    // when no confirm was seen for this key (recently, to cover
+                    // reordering).
+                    let recently_delivered = self.input.ime_enter_last_event.is_some_and(|at| {
+                        at.elapsed() < std::time::Duration::from_millis(250)
+                    });
+                    if self.input.ime_enter_delivered_seq != self.input.ime_enter_seq
+                        && !recently_delivered
+                    {
+                        for state in [ElementState::Pressed, ElementState::Released] {
+                            self.emit_key_event(
+                                Keycode::Enter,
+                                state,
+                                DeviceId::from_raw(key.device_id),
+                                false,
+                                false,
+                                event_handler,
+                            );
+                        }
+                    }
                     return;
                 }
                 if state.is_pressed() {
@@ -999,13 +1116,57 @@ impl<T: 'static> EventLoop<T> {
                         self.window_target.p.shared.lock().ime_reattach_needed = !attached;
                     }
                 }
+                let unicode = char::from_u32(key.unicode).filter(|ch| !ch.is_control());
+                // While the IME owns text input this platform reports
+                // `unicode = 0` for every key and inserts the text itself,
+                // committing what it inserted as an IME text input event (a
+                // Chinese IME turns the comma key into `，`). Deriving the
+                // key's character from the layout here as well inserted a
+                // converted character twice — `10,10` arrived as `10,,10` on
+                // the HarmonyOS IME (#33) — so the layout character is held
+                // back and delivered as an IME commit at key release, unless
+                // the IME committed text of its own first.
+                if unicode.is_none() && self.ime_owns_text() {
+                    if state.is_pressed() {
+                        // A new press makes any held character final: the IME
+                        // commits a converted key before that key's release.
+                        self.flush_pending_key_text(event_handler);
+                        if let Some(text) = self.layout_key_char(key.code) {
+                            self.input.ime_key_text_pending = Some(PendingImeKeyText {
+                                keycode: key.code,
+                                text,
+                            });
+                        }
+                    } else if self
+                        .input
+                        .ime_key_text_pending
+                        .as_ref()
+                        .is_some_and(|pending| pending.keycode == key.code)
+                    {
+                        // No IME commit arrived for this key: deliver the
+                        // layout character the key press held back.
+                        self.flush_pending_key_text(event_handler);
+                    }
+                    self.emit_key_event_without_text(
+                        key.code,
+                        state,
+                        DeviceId::from_raw(key.device_id),
+                        false,
+                        false,
+                        event_handler,
+                    );
+                    return;
+                }
+                // The IME does not own this key's text: deliver any held
+                // character first so text keeps its order.
+                self.flush_pending_key_text(event_handler);
                 self.emit_key_event_with_unicode(
                     key.code,
                     state,
                     device_id,
                     repeat,
                     false,
-                    char::from_u32(key.unicode).filter(|ch| !ch.is_control()),
+                    unicode,
                     event_handler,
                 );
             },
@@ -1774,6 +1935,58 @@ impl<T: 'static> EventLoop<T> {
     ) where
         F: FnMut(event::Event<T>, &event_loop::ActiveEventLoop) + ?Sized,
     {
+        self.emit_key_event_resolved(
+            keycode,
+            state,
+            device_id,
+            repeat,
+            is_synthetic,
+            unicode,
+            true,
+            event_handler,
+        );
+    }
+
+    /// Emits a key event without the character the layout would derive for it.
+    ///
+    /// Used while the IME owns text input: the character is delivered as an
+    /// `Ime::Commit` instead (#33, see the ArkUI key arm).
+    fn emit_key_event_without_text<F>(
+        &mut self,
+        keycode: Keycode,
+        state: ElementState,
+        device_id: DeviceId,
+        repeat: bool,
+        is_synthetic: bool,
+        event_handler: &mut F,
+    ) where
+        F: FnMut(event::Event<T>, &event_loop::ActiveEventLoop) + ?Sized,
+    {
+        self.emit_key_event_resolved(
+            keycode,
+            state,
+            device_id,
+            repeat,
+            is_synthetic,
+            None,
+            false,
+            event_handler,
+        );
+    }
+
+    fn emit_key_event_resolved<F>(
+        &mut self,
+        keycode: Keycode,
+        state: ElementState,
+        device_id: DeviceId,
+        repeat: bool,
+        is_synthetic: bool,
+        unicode: Option<char>,
+        carry_text: bool,
+        event_handler: &mut F,
+    ) where
+        F: FnMut(event::Event<T>, &event_loop::ActiveEventLoop) + ?Sized,
+    {
         if let Some(modifiers) = self.update_modifiers(keycode, state) {
             self.emit_window_event(
                 self.current_window,
@@ -1791,7 +2004,11 @@ impl<T: 'static> EventLoop<T> {
             self.input.caps_lock,
             self.input.num_lock,
         );
-        let text = keycodes::resolve_key_text(&logical_key, state, self.input.modifiers, unicode);
+        let text = if carry_text {
+            keycodes::resolve_key_text(&logical_key, state, self.input.modifiers, unicode)
+        } else {
+            None
+        };
         if !is_synthetic {
             if state.is_pressed() {
                 if let Some(slot) =
@@ -1825,6 +2042,52 @@ impl<T: 'static> EventLoop<T> {
             },
             event_handler,
         );
+    }
+
+    /// Whether the IME owns text input for this window: keys carry no
+    /// `unicode` and the IME inserts the text it commits itself (#33).
+    fn ime_owns_text(&self) -> bool {
+        self.window_target.p.shared.lock().ime_allowed
+    }
+
+    /// The single character this platform's layout assigns to a key press.
+    ///
+    /// The ArkUI key event reports `unicode = 0` for every key, so this
+    /// mirrors the layout fallback in `emit_key_event_with_unicode`.
+    fn layout_key_char(&self, keycode: Keycode) -> Option<char> {
+        let logical = keycodes::resolve_logical_key(
+            keycode,
+            None,
+            self.input.modifiers.shift_key(),
+            self.input.caps_lock,
+            self.input.num_lock,
+        );
+        let text = keycodes::resolve_key_text(
+            &logical,
+            ElementState::Pressed,
+            self.input.modifiers,
+            None,
+        )?;
+        let mut chars = text.chars();
+        match (chars.next(), chars.next()) {
+            (Some(ch), None) => Some(ch),
+            _ => None,
+        }
+    }
+
+    /// Delivers a character held back while the IME owned text input as an
+    /// IME commit, so editors insert it exactly once (#33).
+    fn flush_pending_key_text<F>(&mut self, event_handler: &mut F)
+    where
+        F: FnMut(event::Event<T>, &event_loop::ActiveEventLoop) + ?Sized,
+    {
+        if let Some(pending) = self.input.ime_key_text_pending.take() {
+            self.emit_window_event(
+                self.current_window,
+                event::WindowEvent::Ime(event::Ime::Commit(pending.text.to_string())),
+                event_handler,
+            );
+        }
     }
 
     fn update_modifiers(&mut self, keycode: Keycode, state: ElementState) -> Option<Modifiers> {
@@ -4690,11 +4953,21 @@ fn configure_ime_key_consumption(app: &OpenHarmonyApp, window_id: i64) {
 }
 
 fn attach_ime_for(app: &OpenHarmonyApp, window_id: i64, context: &str) -> bool {
+    use openharmony_ability::ime::{EnterKey, InputType};
     let _ = app.set_text_input_active_for(window_id, true);
     configure_ime_key_consumption(app, window_id);
     if let Err(error) = app.try_attach_ime_for(window_id) {
         warn!("Cannot attach OHOS IME {context}: {error}");
         return false;
+    }
+    // egui-winit calls `set_ime_purpose` only when the purpose *changes* from its
+    // default (Normal), so the first editor would otherwise attach with an
+    // unspecified enter key. The IME then consumes a hardware Enter without
+    // delivering `EnterEvent` or a newline commit, leaving Enter dead at every
+    // prompt that enables the IME (#33). Configure the enter-to-confirm field
+    // the same way `set_ime_purpose` does, on every attach.
+    if let Err(error) = app.configure_ime_for(window_id, EnterKey::Done, InputType::Text) {
+        warn!("Cannot configure OHOS IME {context}: {error}");
     }
     true
 }
