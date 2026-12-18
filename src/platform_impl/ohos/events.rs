@@ -1,18 +1,19 @@
 //! Platform events without a cross-platform winit equivalent.
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Mutex};
 
 static PENDING: AtomicBool = AtomicBool::new(false);
+static SUBSCRIBERS: Mutex<Vec<mpsc::Sender<PlatformEvent>>> = Mutex::new(Vec::new());
 
 pub(crate) fn take_pending() -> bool {
     PENDING.swap(false, Ordering::AcqRel)
 }
 
-/// Native system events. Subscribe before the first application frame.
+/// Events emitted by OpenHarmony host abilities and plugins.
 #[derive(Clone, Debug)]
 pub enum PlatformEvent {
     /// Launch/deep-link data, including notification response parameters.
-    Want { uri: String, parameters: String },
+    Want { uri: String, parameters: Vec<openharmony_ability::WantParameterEntry> },
     #[cfg(feature = "extended-plugins")]
     Menu { id: String },
     #[cfg(feature = "extended-plugins")]
@@ -23,34 +24,42 @@ pub enum PlatformEvent {
     ScreenReader(bool),
 }
 
-fn subscribers() -> &'static Mutex<Vec<mpsc::Sender<PlatformEvent>>> {
-    static SUBSCRIBERS: OnceLock<Mutex<Vec<mpsc::Sender<PlatformEvent>>>> = OnceLock::new();
-    SUBSCRIBERS.get_or_init(Default::default)
-}
-
 /// Drain this receiver during the application's next UI update.
 pub fn subscribe() -> mpsc::Receiver<PlatformEvent> {
     let (tx, rx) = mpsc::channel();
-    subscribers().lock().unwrap().push(tx);
+    SUBSCRIBERS.lock().unwrap().push(tx);
     rx
 }
 
-pub(crate) fn emit(event: PlatformEvent) {
-    subscribers().lock().unwrap().retain(|tx| tx.send(event.clone()).is_ok());
-    PENDING.store(true, Ordering::Release);
+pub(crate) fn emit(event: PlatformEvent) -> bool {
+    let mut subscribers = SUBSCRIBERS.lock().unwrap();
+    subscribers.retain(|tx| tx.send(event.clone()).is_ok());
+    let delivered = !subscribers.is_empty();
+    if delivered {
+        PENDING.store(true, Ordering::Release);
+    }
+    delivered
 }
 
 #[cfg(feature = "extended-plugins")]
-pub(crate) fn register_plugins(app: &openharmony_ability::OpenHarmonyApp) {
-    use super::plugins::{accessibility::AccessibilityClient, menu, system_state};
-    static REGISTERED: OnceLock<()> = OnceLock::new();
-    REGISTERED.get_or_init(|| {
+pub(crate) fn register_plugins(
+    app: &openharmony_ability::OpenHarmonyApp,
+) -> openharmony_ability::napi_ohos::Result<()> {
+    use std::sync::OnceLock;
+
+    use super::plugins::accessibility::AccessibilityClient;
+    use super::plugins::menu::{self, MenuClickEvent, MenuClient};
+    use super::plugins::system_state::{SystemStateChangedEvent, SystemStateClient};
+    struct Senders {
+        menu_tx: crossbeam_channel::Sender<MenuClickEvent>,
+        open_tx: crossbeam_channel::Sender<menu::MenuOpenEvent>,
+        state_tx: crossbeam_channel::Sender<SystemStateChangedEvent>,
+    }
+    static SENDERS: OnceLock<Senders> = OnceLock::new();
+    let senders = SENDERS.get_or_init(|| {
         let (menu_tx, menu_rx) = crossbeam_channel::unbounded();
         let (open_tx, open_rx) = crossbeam_channel::unbounded();
         let (state_tx, state_rx) = crossbeam_channel::unbounded();
-        menu::register_menu_event_sender(menu_tx);
-        menu::register_menu_open_event_sender(open_tx);
-        system_state::register_system_state_event_sender(state_tx);
         let wake = super::frame::main_wake(app);
         // These plugin callbacks run on ArkTS's thread. Receive elsewhere and wake
         // the event loop; never synchronously invoke UI or a bridge in a callback.
@@ -58,16 +67,22 @@ pub(crate) fn register_plugins(app: &openharmony_ability::OpenHarmonyApp) {
             .name("ohos-platform-events".into())
             .spawn(move || loop {
                 let event = crossbeam_channel::select! {
-                    recv(menu_rx) -> value => value.ok().map(|id| PlatformEvent::Menu { id }),
+                    recv(menu_rx) -> value => value.ok().map(|MenuClickEvent { menu_id, .. }| PlatformEvent::Menu { id: menu_id }),
                     recv(open_rx) -> value => value.ok().map(|event: menu::MenuOpenEvent| PlatformEvent::MenuOpened { window_id: event.window_id }),
                     recv(state_rx) -> value => value.ok().map(PlatformEvent::SystemState),
                 };
                 let Some(event) = event else { break };
-                emit(event);
-                wake.notify();
+                if emit(event) {
+                    wake.notify();
+                }
             })
             .expect("create OHOS platform event thread");
+        Senders { menu_tx, open_tx, state_tx }
     });
+    let menu_client = MenuClient::new(app)?;
+    menu_client.set_click_sender(Some(senders.menu_tx.clone()))?;
+    menu_client.set_open_sender(Some(senders.open_tx.clone()))?;
+    SystemStateClient::new(app)?.set_state_event_sender(Some(senders.state_tx.clone()))?;
     let wake = super::frame::main_wake(app);
     let app = app.clone();
     super::task::spawn(async move {
@@ -75,8 +90,9 @@ pub(crate) fn register_plugins(app: &openharmony_ability::OpenHarmonyApp) {
             let client = AccessibilityClient::new(&app)?;
             client
                 .subscribe_state_change(move |enabled| {
-                    emit(PlatformEvent::ScreenReader(enabled));
-                    wake.notify();
+                    if emit(PlatformEvent::ScreenReader(enabled)) {
+                        wake.notify();
+                    }
                 })
                 .await
         }
@@ -85,4 +101,5 @@ pub(crate) fn register_plugins(app: &openharmony_ability::OpenHarmonyApp) {
             tracing::warn!("OHOS screen reader subscription: {error}");
         }
     });
+    Ok(())
 }

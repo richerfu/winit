@@ -22,6 +22,25 @@ mod windows;
 #[cfg(ohos_platform)]
 mod ohos;
 
+#[cfg(all(test, not(ohos_platform)))]
+#[path = "ohos"]
+mod ohos_unit_tests {
+    #[allow(dead_code)]
+    mod cursor;
+    #[allow(dead_code)]
+    mod frame_request;
+    #[allow(dead_code)]
+    mod placement;
+    #[allow(dead_code)]
+    mod pointer;
+    #[allow(dead_code)]
+    mod resize_settle;
+    #[allow(dead_code)]
+    mod safe_area;
+    #[allow(dead_code)]
+    mod window_lifecycle;
+}
+
 #[cfg(android_platform)]
 use android as platform;
 #[cfg(ios_platform)]

@@ -1,8 +1,6 @@
 //! A request ticket and its frame time share one lock across render sessions.
-use std::{
-    sync::Mutex,
-    time::{Duration, Instant},
-};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FrameTicket(u64);
@@ -38,11 +36,14 @@ pub(crate) struct FrameRequest {
 impl FrameRequest {
     pub(crate) fn set_active(&self, active: bool) {
         let mut state = self.state.lock().unwrap();
-        if state.active != active {
-            state.active = active;
+        if state.active == active {
+            return;
+        }
+        state.active = active;
+        if !active {
+            state.generation = state.generation.wrapping_add(1);
             state.requested = None;
             state.pending = None;
-            state.failed = false;
         }
     }
 

@@ -21,3 +21,25 @@ impl ResizeSettle {
         false
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settle_extends_monotonically_and_expires() {
+        let mut settle = ResizeSettle::default();
+        let t0 = Instant::now();
+        assert!(!settle.active(t0));
+
+        settle.extend(t0);
+        assert!(settle.active(t0 + Duration::from_millis(100)));
+
+        // Extending from an earlier timestamp must not shorten the active deadline.
+        settle.extend(t0 + Duration::from_millis(150));
+        settle.extend(t0 + Duration::from_millis(50));
+        assert!(settle.active(t0 + SETTLE + Duration::from_millis(100)));
+        assert!(!settle.active(t0 + SETTLE + Duration::from_millis(150)));
+        assert!(!settle.active(t0));
+    }
+}

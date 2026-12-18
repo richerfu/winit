@@ -1,26 +1,23 @@
 //! Typed platform capabilities, registered while the Ability initializer is running.
 //!
 //! The application must install the matching ArkTS HARs in `NativeAbility.bridgePlugins`.
-//! `extended-plugins` adds menus, notifications, process control, system and accessibility state.
+//! `extended-plugins` adds menus, notifications, system and accessibility state.
 
 use openharmony_ability::OpenHarmonyApp;
 
-pub use openharmony_ability_plugin_window as window;
-
+#[cfg(feature = "extended-plugins")]
+pub use openharmony_ability_plugin_accessibility as accessibility;
 pub use openharmony_ability_plugin_app_control as app_control;
 pub use openharmony_ability_plugin_clipboard as clipboard;
 pub use openharmony_ability_plugin_files as files;
 pub use openharmony_ability_plugin_permission as permission;
 pub use openharmony_ability_plugin_url as url;
+pub use openharmony_ability_plugin_window as window;
 
-#[cfg(feature = "extended-plugins")]
-pub use openharmony_ability_plugin_accessibility as accessibility;
 #[cfg(feature = "extended-plugins")]
 pub use openharmony_ability_plugin_menu as menu;
 #[cfg(feature = "extended-plugins")]
 pub use openharmony_ability_plugin_notification as notification;
-#[cfg(feature = "extended-plugins")]
-pub use openharmony_ability_plugin_process as process;
 #[cfg(feature = "extended-plugins")]
 pub use openharmony_ability_plugin_system_state as system_state;
 
@@ -36,22 +33,24 @@ pub(crate) fn register_enabled(app: &OpenHarmonyApp) -> openharmony_ability::nap
             }
         };
     }
-    register!(clipboard::ClipboardBridgePlugin::default(), clipboard::ClipboardBridgePlugin);
+    register!(clipboard::ClipboardBridgePlugin, clipboard::ClipboardBridgePlugin);
     register!(url::UrlBridgePlugin, url::UrlBridgePlugin);
     register!(files::FilesBridgePlugin, files::FilesBridgePlugin);
-    register!(app_control::AppControlBridgePlugin, app_control::AppControlBridgePlugin);
+    register!(app_control::AppControlBridgePlugin::new(), app_control::AppControlBridgePlugin);
     register!(permission::PermissionBridgePlugin, permission::PermissionBridgePlugin);
     #[cfg(feature = "extended-plugins")]
     {
-        register!(menu::MenuBridgePlugin, menu::MenuBridgePlugin);
+        register!(menu::MenuBridgePlugin::new(), menu::MenuBridgePlugin);
         register!(notification::NotificationBridgePlugin, notification::NotificationBridgePlugin);
-        register!(process::ProcessBridgePlugin, process::ProcessBridgePlugin);
-        register!(system_state::SystemStateBridgePlugin, system_state::SystemStateBridgePlugin);
+        register!(
+            system_state::SystemStateBridgePlugin::new(),
+            system_state::SystemStateBridgePlugin
+        );
         register!(
             accessibility::AccessibilityBridgePlugin::new(app),
             accessibility::AccessibilityBridgePlugin
         );
-        super::events::register_plugins(app);
+        super::events::register_plugins(app)?;
     }
     Ok(())
 }

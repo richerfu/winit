@@ -10,7 +10,7 @@ use std::sync::Mutex;
 
 use dpi::PhysicalPosition;
 use openharmony_ability::{
-    DragInputData, DragOperation, DragPhase, DragPreview, NativeDragResult, NativeFileDrag,
+    DragInputData, DragOperation, DragPhase, DragPreview, NativeDrag, NativeDragResult,
     OpenHarmonyApp,
 };
 
@@ -89,11 +89,19 @@ pub(crate) fn emit_drag_drop_event(event: DragDropEvent) {
 
 #[derive(Debug, Default)]
 pub(crate) struct DragDrop {
-    active: bool,
+    active_window: Option<WindowId>,
     files: Vec<PathBuf>,
 }
 
 impl DragDrop {
+    pub(crate) fn discard_window(&mut self, window: WindowId) {
+        if self.active_window == Some(window) {
+            self.active_window = None;
+            self.files.clear();
+            set_last_position(None);
+        }
+    }
+
     pub fn event(
         &mut self,
         window: WindowId,
@@ -115,7 +123,7 @@ impl DragDrop {
 
         match drag.phase {
             DragPhase::Enter => {
-                self.active = true;
+                self.active_window = Some(window);
                 set_last_position(Some(position));
                 drag.response.accept();
                 let paths = resolve_paths(&drag.file_uris);
@@ -131,7 +139,7 @@ impl DragDrop {
                 events
             },
             DragPhase::Move => {
-                if self.active {
+                if self.active_window == Some(window) {
                     set_last_position(Some(position));
                     drag.response.accept();
                     emit_drag_drop_event(DragDropEvent::Over { window_id: window, position });
@@ -141,10 +149,10 @@ impl DragDrop {
                 }
             },
             DragPhase::Drop => {
-                if !self.active {
+                if self.active_window != Some(window) {
                     return Vec::new();
                 }
-                self.active = false;
+                self.active_window = None;
                 set_last_position(Some(position));
                 drag.response.accept();
                 let mut paths = resolve_paths(&drag.file_uris);
@@ -164,10 +172,10 @@ impl DragDrop {
                 events
             },
             DragPhase::Leave => {
-                if !self.active {
+                if self.active_window != Some(window) {
                     return Vec::new();
                 }
-                self.active = false;
+                self.active_window = None;
                 set_last_position(None);
                 self.files.clear();
                 emit_drag_drop_event(DragDropEvent::Left { window_id: window });
@@ -202,7 +210,7 @@ thread_local! {
 struct Outgoing {
     id: i64,
     source: WindowId,
-    session: Option<NativeFileDrag>,
+    session: Option<NativeDrag>,
     failed: bool,
 }
 
@@ -262,16 +270,9 @@ pub fn start_file_drag_with_options(
         if !OUTGOING.with_borrow(|outgoing| outgoing.as_ref().is_some_and(|drag| drag.id == id)) {
             return;
         }
-        let session =
-            app.with_xcomponent_for(raw_window_id, NativeFileDrag::node_handle).map(|node| {
-                NativeFileDrag::start_with_preview(
-                    node,
-                    pointer,
-                    &files,
-                    preview,
-                    app.create_waker(),
-                )
-            });
+        let session = app.with_xcomponent_for(raw_window_id, NativeDrag::node_handle).map(|node| {
+            NativeDrag::start_with_preview(node, pointer, &files, preview, app.create_waker())
+        });
         OUTGOING.with_borrow_mut(|outgoing| {
             if let Some(outgoing) = outgoing.as_mut().filter(|drag| drag.id == id) {
                 match session {

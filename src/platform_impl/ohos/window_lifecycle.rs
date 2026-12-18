@@ -5,50 +5,47 @@ pub(crate) struct WindowLifecycle {
     pub(crate) closed: bool,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct CloseEvents {
-    pub(crate) close_requested: bool,
-    pub(crate) destroyed: bool,
-}
-
 impl WindowLifecycle {
-    pub(crate) fn surface_created(&mut self) -> bool {
-        if self.closed {
-            return false;
-        }
-        self.surface_available = true;
-        true
-    }
-
-    pub(crate) fn surface_destroyed(&mut self) -> CloseEvents {
-        self.surface_available = false;
-        if self.dropped_by_app {
-            self.close()
-        } else {
-            CloseEvents::default()
-        }
-    }
-
-    pub(crate) fn close(&mut self) -> CloseEvents {
-        if self.closed {
-            return CloseEvents::default();
-        }
-        self.closed = true;
-        self.surface_available = false;
-        CloseEvents { close_requested: !self.dropped_by_app, destroyed: true }
-    }
-
-    pub(crate) fn presentable(&self, visible: bool, minimized: bool) -> bool {
-        self.surface_available && visible && !minimized && !self.closed && !self.dropped_by_app
+    pub(crate) fn presentable(&self, occluded: bool, privacy_pending: bool) -> bool {
+        self.surface_available
+            && !occluded
+            && !privacy_pending
+            && !self.closed
+            && !self.dropped_by_app
     }
 
     pub(crate) fn take_redraw(
         &self,
         tick: bool,
-        visible: bool,
-        minimized: bool,
+        occluded: bool,
+        privacy_pending: bool,
         pending: &mut bool,
     ) -> bool {
-        tick && self.presentable(visible, minimized) && std::mem::take(pending)
+        tick && self.presentable(occluded, privacy_pending) && std::mem::take(pending)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presentable_gates_on_surface_occlusion_privacy_and_close() {
+        let mut lc = WindowLifecycle::default();
+        assert!(!lc.presentable(false, false));
+
+        lc.surface_available = true;
+        assert!(lc.presentable(false, false));
+        assert!(!lc.presentable(true, false));
+        assert!(!lc.presentable(false, true));
+
+        let mut pending = true;
+        assert!(!lc.take_redraw(true, false, true, &mut pending));
+        assert!(pending);
+        assert!(lc.take_redraw(true, false, false, &mut pending));
+        assert!(!pending);
+
+        lc.dropped_by_app = true;
+        assert!(!lc.presentable(false, false));
     }
 }

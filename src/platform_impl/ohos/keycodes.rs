@@ -512,6 +512,7 @@ pub fn resolve_key_text(
     match logical_key {
         Key::Character(text) => Some(text.clone()),
         Key::Named(NamedKey::Space) => Some(SmolStr::new(" ")),
+        Key::Named(NamedKey::Enter) => Some(SmolStr::new("\r")),
         _ => None,
     }
 }
@@ -601,6 +602,33 @@ mod tests {
                 Some('€'),
             ),
             Some(SmolStr::new("€"))
+        );
+        assert_eq!(
+            resolve_key_text(
+                &Key::Named(NamedKey::Enter),
+                ElementState::Pressed,
+                ModifiersState::empty(),
+                None,
+            ),
+            Some(SmolStr::new("\r"))
+        );
+        assert_eq!(
+            resolve_key_text(
+                &Key::Named(NamedKey::Enter),
+                ElementState::Released,
+                ModifiersState::empty(),
+                None,
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_key_text(
+                &Key::Named(NamedKey::Enter),
+                ElementState::Pressed,
+                ModifiersState::CONTROL,
+                None,
+            ),
+            None
         );
     }
 }

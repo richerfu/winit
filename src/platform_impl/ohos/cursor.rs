@@ -61,6 +61,12 @@ mod tests {
         assert_eq!(style(CursorIcon::ZoomOut), 28);
         assert_eq!(style(CursorIcon::Wait), 42);
         assert_eq!(style(CursorIcon::Progress), 43);
+        assert_eq!(style(CursorIcon::NeResize), 7);
+        assert_eq!(style(CursorIcon::NwResize), 8);
+        assert_eq!(style(CursorIcon::SeResize), 9);
+        assert_eq!(style(CursorIcon::SwResize), 10);
+        assert_eq!(style(CursorIcon::NeswResize), 11);
+        assert_eq!(style(CursorIcon::NwseResize), 12);
         assert_eq!(style(CursorIcon::Cell), 0);
         assert_eq!(style(CursorIcon::ContextMenu), 0);
         assert_eq!(style(CursorIcon::Alias), 0);
