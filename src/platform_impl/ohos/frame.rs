@@ -38,6 +38,19 @@ pub(crate) fn main_wake(app: &OpenHarmonyApp) -> Arc<MainWake> {
     .clone()
 }
 
+/// Ends a loop turn of [`main_wake`], deferring any wake requested during the turn to the next
+/// libuv tick via the bridge main-thread scheduler (never into the queue `drain_input()` is
+/// currently emptying).
+pub(crate) fn end_wake_turn(wake: &Arc<MainWake>, app: &OpenHarmonyApp, fallback: bool) {
+    wake.end_turn(
+        &|task| match app.main_thread() {
+            Ok(scheduler) => scheduler.dispatch(task).is_ok(),
+            Err(_) => false,
+        },
+        fallback,
+    );
+}
+
 /// QoS is a property of the Ability UI thread, shared by all its windows.
 /// Only the event loop may change it, never a worker dropping a window.
 #[derive(Default, Debug)]
@@ -189,8 +202,12 @@ impl FrameScheduler {
     }
 
     /// Prepares the frame before invoking `RedrawRequested`: hints peak
-    /// LTPO refresh rate, applies a 1-frame RenderService presentation cushion when supported,
-    /// and pre-arms the next VSync tick.
+    /// LTPO refresh rate and applies a 1-frame RenderService presentation cushion when supported.
+    ///
+    /// The next VSync is deliberately *not* pre-armed here: a frame slower than one VSync period
+    /// would otherwise receive the tick while `RedrawRequested` is still running and immediately
+    /// schedule another turn. Continuous rendering re-arms after the handler returns
+    /// (`Window::request_redraw`, resize settling, `ControlFlow::Poll`).
     pub(crate) fn begin_redraw(&self, vsync_timestamp_ns: i64, target_hz: impl FnOnce() -> u32) {
         *self.last_redraw.lock().unwrap() = Some(Instant::now());
         if self.hinted_rate.load(Ordering::Relaxed) == 0 {
@@ -212,9 +229,6 @@ impl FrameScheduler {
                     self.pacing_active.store(true, Ordering::Relaxed);
                 }
             }
-        }
-        if self.healthy() {
-            self.request_frame();
         }
     }
 

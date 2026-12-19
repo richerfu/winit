@@ -1,7 +1,7 @@
 #![cfg(target_env = "ohos")]
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fmt::{self, Display, Formatter};
 use std::hash::Hash;
 use std::marker::PhantomData;
@@ -154,9 +154,36 @@ impl DeviceId {
 const GLOBAL_WINDOW: WindowId = WindowId::from_raw(0);
 static EVENT_LOOP_CREATED: AtomicBool = AtomicBool::new(false);
 
+#[derive(Debug, Clone, Copy)]
+struct ActiveFinger {
+    device_id: DeviceId,
+    location: PhysicalPosition<f64>,
+}
+
+/// Pointer contacts cleared without their native release (focus loss, surface destruction).
+#[derive(Debug, Default)]
+struct ReleasedPointers {
+    fingers: Vec<(i32, ActiveFinger)>,
+    mouse_buttons: Vec<OhosMouseButton>,
+    mouse_device_id: Option<DeviceId>,
+}
+
+impl ReleasedPointers {
+    fn take_from(input: &mut InputState) -> Self {
+        let mut fingers: Vec<_> = input.pressed_fingers.drain().collect();
+        fingers.sort_by_key(|(id, _)| *id);
+        Self {
+            fingers,
+            mouse_buttons: std::mem::take(&mut input.pressed_mouse_buttons),
+            mouse_device_id: input.mouse_device_id,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct InputState {
-    pressed_fingers: HashSet<i32>,
+    /// Active touch contacts with their last reported location, so they can be cancelled.
+    pressed_fingers: HashMap<i32, ActiveFinger>,
     mouse_inside: bool,
     mouse_device_id: Option<DeviceId>,
     last_mouse_position: Option<PhysicalPosition<f64>>,
@@ -173,7 +200,7 @@ struct InputState {
 impl Default for InputState {
     fn default() -> Self {
         Self {
-            pressed_fingers: HashSet::new(),
+            pressed_fingers: HashMap::new(),
             mouse_inside: false,
             mouse_device_id: None,
             last_mouse_position: None,
@@ -264,6 +291,10 @@ struct WindowState {
     min_size: Option<PhysicalSize<u32>>,
     max_size: Option<PhysicalSize<u32>>,
     real_window_id: Option<i32>,
+    /// Cursor grab requested by the application (`Some(confined)`), re-applied on focus gain.
+    cursor_grab: Option<bool>,
+    /// Whether the native cursor lock is currently held for this window.
+    cursor_grab_active: bool,
     display_id: Option<u64>,
     display_dirty: bool,
     redraw_pending: bool,
@@ -349,6 +380,8 @@ impl SharedWindowState {
                 min_size: None,
                 max_size: None,
                 real_window_id: None,
+                cursor_grab: None,
+                cursor_grab_active: false,
                 display_id: u64::try_from(app.config().display_id).ok(),
                 display_dirty: false,
                 redraw_pending: false,
@@ -483,6 +516,40 @@ impl SharedWindowState {
         state.redraw_pending = true;
         if state.presentable() {
             self.frame.request_redraw();
+        }
+    }
+
+    /// Releases a held native cursor lock (focus loss, surface destruction) while remembering the
+    /// application's request so it can be restored when the window regains focus.
+    fn release_cursor_grab(&self) {
+        let real_id = {
+            let mut state = self.lock();
+            if !std::mem::take(&mut state.cursor_grab_active) {
+                return;
+            }
+            state.real_window_id
+        };
+        if let Some(id) = real_id {
+            if let Err(error) = ohos_window_manager_binding::Window::from_id(id).unlock_cursor() {
+                warn!("OHOS release cursor grab: {error}");
+            }
+        }
+    }
+
+    fn restore_cursor_grab(&self) {
+        let (confined, id) = {
+            let state = self.lock();
+            if state.cursor_grab_active || !state.presentable() {
+                return;
+            }
+            match (state.cursor_grab, state.real_window_id) {
+                (Some(confined), Some(id)) => (confined, id),
+                _ => return,
+            }
+        };
+        match ohos_window_manager_binding::Window::from_id(id).lock_cursor(confined) {
+            Ok(_) => self.lock().cursor_grab_active = true,
+            Err(error) => warn!("OHOS restore cursor grab: {error}"),
         }
     }
 
@@ -1283,12 +1350,21 @@ impl<T: 'static> EventLoop<T> {
                 matches!(action, TouchEvent::Up),
             );
         }
+        let device_id = DeviceId::from_raw(raw_device_id);
+        let location = PhysicalPosition::new(f64::from(x), f64::from(y));
         let phase = match action {
             TouchEvent::Down => {
-                self.input.pressed_fingers.insert(raw_finger_id);
+                self.input
+                    .pressed_fingers
+                    .insert(raw_finger_id, ActiveFinger { device_id, location });
                 TouchPhase::Started
             },
-            TouchEvent::Move => TouchPhase::Moved,
+            TouchEvent::Move => {
+                if let Some(finger) = self.input.pressed_fingers.get_mut(&raw_finger_id) {
+                    *finger = ActiveFinger { device_id, location };
+                }
+                TouchPhase::Moved
+            },
             TouchEvent::Up => {
                 self.input.pressed_fingers.remove(&raw_finger_id);
                 TouchPhase::Ended
@@ -1302,8 +1378,6 @@ impl<T: 'static> EventLoop<T> {
         let force = stylus
             .and_then(stylus::stylus_force)
             .or_else(|| Some(Force::Normalized(normalized_force(raw_force))));
-        let device_id = DeviceId::from_raw(raw_device_id);
-        let location = PhysicalPosition::new(f64::from(x), f64::from(y));
         let id = u64::try_from(raw_finger_id).unwrap_or(0);
         self.emit_window_event(
             self.current_window,
@@ -1812,8 +1886,22 @@ impl<T: 'static> EventLoop<T> {
             Box<dyn FnMut(event::Event<T>, &event_loop::ActiveEventLoop) + 'static>,
         > = Some(unsafe { std::mem::transmute(event_handler_cell) });
 
+        let wake_app = openharmony_app.clone();
         openharmony_app.run_loop(move |event| {
-            self.window_target.p.main_wake.begin_turn();
+            // Ends the wake turn even if the handler unwinds, so `in_turn` can never stick.
+            struct WakeTurn<'a> {
+                wake: Arc<main_wake::MainWake>,
+                app: &'a OpenHarmonyApp,
+                closing: bool,
+            }
+            impl Drop for WakeTurn<'_> {
+                fn drop(&mut self) {
+                    frame::end_wake_turn(&self.wake, self.app, !self.closing);
+                }
+            }
+            let wake = self.window_target.p.main_wake.clone();
+            wake.begin_turn();
+            let mut turn = WakeTurn { wake, app: &wake_app, closing: false };
             let destroyed = matches!(event, MainEvent::Destroy);
             if let Some(handler) = handler_opt.as_mut() {
                 self.single_iteration(event, &mut **handler);
@@ -1842,6 +1930,7 @@ impl<T: 'static> EventLoop<T> {
                     });
                 }
             }
+            turn.closing = destroyed || handler_opt.is_none();
         });
         Ok(())
     }
@@ -1897,11 +1986,63 @@ impl<T: 'static> EventLoop<T> {
         }
     }
 
-    fn clear_window_input(&mut self, id: WindowId) {
-        if self.current_window == id {
-            self.input = InputState::default();
-        }
+    fn clear_window_input<F>(&mut self, id: WindowId, event_handler: &mut F)
+    where
+        F: FnMut(event::Event<T>, &event_loop::ActiveEventLoop) + ?Sized,
+    {
+        let released = if self.current_window == id {
+            Some(ReleasedPointers::take_from(&mut std::mem::take(&mut self.input)))
+        } else {
+            self.input_states.get_mut(&id).map(ReleasedPointers::take_from)
+        };
         self.input_states.remove(&id);
+        let shared = self.window_target.p.windows.lock().unwrap().get(&id).cloned();
+        if let Some(shared) = shared {
+            shared.release_cursor_grab();
+        }
+        if let Some(released) = released {
+            self.emit_released_pointers(id, released, event_handler);
+        }
+    }
+
+    /// Delivers synthetic `Touch(Cancelled)` / `MouseInput(Released)` for contacts that were
+    /// cleared without a native release, so applications never keep a stuck press.
+    fn emit_released_pointers<F>(
+        &mut self,
+        id: WindowId,
+        released: ReleasedPointers,
+        event_handler: &mut F,
+    ) where
+        F: FnMut(event::Event<T>, &event_loop::ActiveEventLoop) + ?Sized,
+    {
+        if !self.window_target.p.owns(id) {
+            return;
+        }
+        for (raw_finger_id, finger) in released.fingers {
+            self.emit_window_event(
+                id,
+                event::WindowEvent::Touch(Touch {
+                    device_id: crate::event::DeviceId(finger.device_id),
+                    phase: TouchPhase::Cancelled,
+                    location: finger.location,
+                    force: None,
+                    id: u64::try_from(raw_finger_id).unwrap_or(0),
+                }),
+                event_handler,
+            );
+        }
+        let device_id = released.mouse_device_id.unwrap_or_else(DeviceId::dummy);
+        for button in released.mouse_buttons {
+            self.emit_window_event(
+                id,
+                event::WindowEvent::MouseInput {
+                    device_id: crate::event::DeviceId(device_id),
+                    state: ElementState::Released,
+                    button: map_mouse_button(button),
+                },
+                event_handler,
+            );
+        }
     }
 
     fn close_window<F>(&mut self, id: WindowId, event_handler: &mut F)
@@ -1933,7 +2074,7 @@ impl<T: 'static> EventLoop<T> {
         self.window_target.p.drag_drop.lock().unwrap().discard_window(crate::window::WindowId(id));
         shared.geometry.cancel();
         drag_drop::cancel_outgoing(Some(crate::window::WindowId(id)));
-        self.clear_window_input(id);
+        self.clear_window_input(id, event_handler);
         self.emit_window_event(id, event::WindowEvent::Destroyed, event_handler);
         self.window_target.p.windows.lock().unwrap().remove(&id);
     }
@@ -1997,7 +2138,7 @@ impl<T: 'static> EventLoop<T> {
                 if state.lifecycle.dropped_by_app && !state.lifecycle.closed {
                     state.lifecycle.closed = true;
                     drop(state);
-                    self.clear_window_input(GLOBAL_WINDOW);
+                    self.clear_window_input(GLOBAL_WINDOW, event_handler);
                     self.emit_window_event(
                         GLOBAL_WINDOW,
                         event::WindowEvent::Destroyed,
@@ -2135,9 +2276,10 @@ impl<T: 'static> EventLoop<T> {
                     let mut state = shared.lock();
                     if state.presentable() && state.resize_settle.active(Instant::now()) {
                         state.redraw_pending = true;
-                        if shared.frame.healthy() {
-                            shared.frame.request_frame();
-                        }
+                    }
+                    // Arm the next VSync only now that the frame is done (see `begin_redraw`).
+                    if state.presentable() && state.redraw_pending && shared.frame.healthy() {
+                        shared.frame.request_frame();
                     }
                 }
             }
@@ -2455,7 +2597,7 @@ impl<T: 'static> EventLoop<T> {
                     .lock()
                     .unwrap()
                     .discard_window(crate::window::WindowId(id));
-                self.clear_window_input(id);
+                self.clear_window_input(id, event_handler);
                 if dropped {
                     self.close_window(id, event_handler);
                 } else {
@@ -2606,7 +2748,7 @@ impl<T: 'static> EventLoop<T> {
             shared.geometry.cancel();
             drop(state);
             shared.frame.detach_surface();
-            self.clear_window_input(id);
+            self.clear_window_input(id, event_handler);
         }
         self.qos.set(false);
         self.suspend(event_handler);
@@ -2699,6 +2841,9 @@ impl<T: 'static> EventLoop<T> {
                     self.emit_window_event(id, event::WindowEvent::Focused(true), event_handler);
                 }
                 let shared = self.window_target.p.windows.lock().unwrap().get(&id).cloned();
+                if let Some(shared) = shared.as_ref() {
+                    shared.restore_cursor_grab();
+                }
                 let should_attach = shared
                     .as_ref()
                     .map(|shared| {
@@ -2723,18 +2868,22 @@ impl<T: 'static> EventLoop<T> {
                     input.map(|input| {
                         input.pressed_keys.clear();
                         let delivered = std::mem::take(&mut input.delivered_keys);
-                        input.pressed_mouse_buttons.clear();
-                        input.pressed_fingers.clear();
+                        let pointers = ReleasedPointers::take_from(input);
                         input.axis_pinch_scale = None;
                         let had_modifiers =
                             !input.modifiers.is_empty() || !input.modifier_keys.is_empty();
                         input.modifiers = ModifiersState::empty();
                         input.modifier_keys = ModifiersKeys::empty();
-                        (delivered, had_modifiers)
+                        (delivered, pointers, had_modifiers)
                     })
                 };
+                let shared = self.window_target.p.windows.lock().unwrap().get(&id).cloned();
+                if let Some(shared) = shared {
+                    shared.release_cursor_grab();
+                }
                 if emit && self.window_target.p.owns(id) {
-                    if let Some((delivered, had_modifiers)) = release {
+                    if let Some((delivered, pointers, had_modifiers)) = release {
+                        self.emit_released_pointers(id, pointers, event_handler);
                         for (keycode, logical_key) in delivered {
                             self.emit_window_event(
                                 id,
@@ -4149,6 +4298,15 @@ impl Window {
             CursorGrabMode::Confined => window.lock_cursor(true),
             CursorGrabMode::Locked => window.lock_cursor(false),
         };
+        if result.is_ok() {
+            let mut state = self.shared.lock();
+            state.cursor_grab = match mode {
+                CursorGrabMode::None => None,
+                CursorGrabMode::Confined => Some(true),
+                CursorGrabMode::Locked => Some(false),
+            };
+            state.cursor_grab_active = state.cursor_grab.is_some();
+        }
         result.map_err(|error| {
             error::ExternalError::Os(os_error!(OsError::from_msg(error.to_string())))
         })

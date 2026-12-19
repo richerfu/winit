@@ -30,6 +30,8 @@ mod ohos_unit_tests {
     #[allow(dead_code)]
     mod frame_request;
     #[allow(dead_code)]
+    mod main_wake;
+    #[allow(dead_code)]
     mod placement;
     #[allow(dead_code)]
     mod pointer;
