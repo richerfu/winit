@@ -28,11 +28,22 @@ pub(crate) struct ThemeSync {
     override_mode: Option<Theme>,
     pending: Option<Option<Theme>>,
     generation: u64,
+    /// Set once any explicit (`Some`) theme has been requested. The app may have
+    /// applied a color-mode override before the window existed (e.g. in ArkTS
+    /// `onCreate`), so after an explicit request `override_mode == None` no
+    /// longer proves that System is active; cleared once a request is confirmed.
+    explicit_requested: bool,
 }
 
 impl ThemeSync {
     pub(crate) fn new(os_theme: Option<Theme>) -> Self {
-        Self { os_theme, override_mode: None, pending: None, generation: 0 }
+        Self {
+            os_theme,
+            override_mode: None,
+            pending: None,
+            generation: 0,
+            explicit_requested: false,
+        }
     }
 
     pub(crate) fn sync_os_theme(&mut self, os_theme: Option<Theme>) {
@@ -40,10 +51,13 @@ impl ThemeSync {
     }
 
     pub(crate) fn begin(&mut self, target: Option<Theme>) -> Option<u64> {
+        if target.is_some() {
+            self.explicit_requested = true;
+        }
         let redundant = match self.pending {
             Some(pending) => pending == target,
             None => match target {
-                None => self.override_mode.is_none(),
+                None => self.override_mode.is_none() && !self.explicit_requested,
                 Some(theme) => {
                     self.override_mode == Some(theme)
                         || (self.override_mode.is_none() && self.os_theme == Some(theme))
@@ -62,6 +76,8 @@ impl ThemeSync {
         if self.generation == generation {
             self.override_mode = target;
             self.pending = None;
+            // The confirmed request makes `override_mode` authoritative again.
+            self.explicit_requested = false;
         }
     }
 
@@ -161,6 +177,21 @@ mod tests {
         sync.finish_ok(gen3, Some(Theme::Dark));
         assert_eq!(sync.begin(Some(Theme::Dark)), None);
         assert!(sync.begin(None).is_some());
+    }
+
+    #[test]
+    fn theme_sync_forwards_system_after_skipped_explicit_request() {
+        // The app may have set an override before the window existed, so even a
+        // skipped explicit request means a later System request must be sent.
+        let mut sync = ThemeSync::new(Some(Theme::Dark));
+        assert_eq!(sync.begin(Some(Theme::Dark)), None);
+        assert!(sync.begin(None).is_some());
+    }
+
+    #[test]
+    fn theme_sync_skips_startup_system_request_without_explicit_request() {
+        let mut sync = ThemeSync::new(Some(Theme::Light));
+        assert_eq!(sync.begin(None), None);
     }
 
     #[test]
