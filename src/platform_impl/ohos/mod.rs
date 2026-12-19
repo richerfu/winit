@@ -62,6 +62,7 @@ mod stylus;
 pub mod task;
 mod timer;
 mod window_lifecycle;
+mod window_policy;
 mod window_status;
 
 pub(crate) use crate::cursor::{
@@ -243,6 +244,7 @@ struct WindowState {
     deferred_minimized: bool,
     host_materialized: bool,
     theme: Option<Theme>,
+    theme_sync: window_policy::ThemeSync,
     ime_allowed: bool,
     ime_reattach_needed: bool,
     ime_purpose: ImePurpose,
@@ -251,6 +253,7 @@ struct WindowState {
     ime_preedit_active: bool,
     pending_ime_events: VecDeque<event::WindowEvent>,
     title: String,
+    title_sync: window_policy::TitleSync,
     resizable: bool,
     decorations: bool,
     enabled_buttons: WindowButtons,
@@ -296,6 +299,7 @@ impl SharedWindowState {
         let window_rect = app.window_rect_for(id);
         let surface_size = physical_size(content_rect.width, content_rect.height);
         let outer_size = physical_size(window_rect.width, window_rect.height);
+        let initial_theme = theme(app.config().color_mode);
 
         Self {
             commands: task::CommandQueue::default(),
@@ -324,7 +328,8 @@ impl SharedWindowState {
                 deferred_dropped: false,
                 deferred_minimized: false,
                 host_materialized: true,
-                theme: theme(app.config().color_mode),
+                theme: initial_theme,
+                theme_sync: window_policy::ThemeSync::new(initial_theme),
                 ime_allowed: false,
                 ime_reattach_needed: false,
                 ime_purpose: ImePurpose::Normal,
@@ -333,6 +338,7 @@ impl SharedWindowState {
                 ime_preedit_active: false,
                 pending_ime_events: VecDeque::new(),
                 title: String::new(),
+                title_sync: window_policy::TitleSync::default(),
                 resizable: true,
                 decorations: true,
                 enabled_buttons: WindowButtons::all(),
@@ -2521,7 +2527,9 @@ impl<T: 'static> EventLoop<T> {
             state.position = PhysicalPosition::new(window_rect.left, window_rect.top);
             state.scale_factor =
                 display_scale(&self.openharmony_app, monitor::current(state.display_id).as_ref());
-            state.theme = theme(self.openharmony_app.config().color_mode);
+            let next_theme = theme(self.openharmony_app.config().color_mode);
+            state.theme = next_theme;
+            state.theme_sync.sync_os_theme(next_theme);
             state.pending_surface_size.take()
         };
         if let Some(size) = requested {
@@ -2876,7 +2884,11 @@ impl<T: 'static> EventLoop<T> {
         let theme = theme(configuration.color_mode);
         let config_display_id = u64::try_from(configuration.display_id).ok();
         for (id, shared) in self.registered_windows() {
-            let old_theme = std::mem::replace(&mut shared.lock().theme, theme);
+            let old_theme = {
+                let mut state = shared.lock();
+                state.theme_sync.sync_os_theme(theme);
+                std::mem::replace(&mut state.theme, theme)
+            };
             self.update_display(id, &shared, config_display_id, event_handler);
             if !self.window_target.p.owns(id) {
                 continue;
@@ -3305,10 +3317,17 @@ impl Window {
         if let Some(fullscreen) = attrs.fullscreen {
             window.set_fullscreen(Some(fullscreen.into()));
         }
-        if let Some(size) = attrs.inner_size {
-            let _ = window.request_inner_size(size);
+        let geometry_policy = window_policy::InitialGeometryPolicy::for_window(
+            self.id == GLOBAL_WINDOW,
+            attrs.inner_size.is_some(),
+            attrs.position.is_some(),
+        );
+        if geometry_policy.apply_inner_size {
+            if let Some(size) = attrs.inner_size {
+                let _ = window.request_inner_size(size);
+            }
         }
-        if self.id == GLOBAL_WINDOW {
+        if geometry_policy.apply_position {
             if let Some(position) = attrs.position {
                 window.set_outer_position(position);
             }
@@ -3550,11 +3569,35 @@ impl Window {
     }
 
     pub fn set_title(&self, title: &str) {
+        let Some(generation) = self.shared.lock().title_sync.begin(title) else {
+            return;
+        };
         let title = title.to_owned();
-        self.command("window title", move |client, state, id| async move {
-            client.set_window_title(id, title.clone()).await?;
-            state.lock().title = title;
-            Ok(())
+        let client = plugins::window::WindowClient::new(&self.app);
+        let state = self.shared.clone();
+        let id = self.id.into_raw() as i64;
+        self.shared.enqueue(async move {
+            {
+                let locked = state.lock();
+                if locked.lifecycle.dropped_by_app || locked.lifecycle.closed {
+                    return;
+                }
+            }
+            let result = match client {
+                Ok(client) => client.set_window_title(id, title.clone()).await,
+                Err(error) => Err(error),
+            };
+            let mut locked = state.lock();
+            match result {
+                Ok(()) => {
+                    locked.title_sync.finish_ok(generation, title.clone());
+                    locked.title = title;
+                },
+                Err(error) => {
+                    locked.title_sync.finish_err(generation);
+                    warn!("OHOS window title: {error}");
+                },
+            }
         });
     }
 
@@ -4264,6 +4307,9 @@ impl Window {
         use plugins::app_control::{
             AppControlBridgePlugin, SetColorModeRequest, SetColorModeResponse,
         };
+        let Some(generation) = self.shared.lock().theme_sync.begin(theme) else {
+            return;
+        };
         let bridge = self.app.bridge();
         let state = self.shared.clone();
         let color_mode = match theme {
@@ -4279,7 +4325,7 @@ impl Window {
                 }
             }
             let result = async {
-                bridge?
+                let response = bridge?
                     .call_sync_from_worker::<
                         AppControlBridgePlugin,
                         SetColorModeRequest,
@@ -4288,11 +4334,22 @@ impl Window {
                         "set-color-mode",
                         SetColorModeRequest { color_mode, request_id: None },
                     )
-                    .await
+                    .await?;
+                if !response.accepted {
+                    return Err(openharmony_ability::napi_ohos::Error::from_reason(
+                        "App-control plugin rejected color mode change",
+                    ));
+                }
+                Ok::<_, openharmony_ability::napi_ohos::Error>(())
             }
             .await;
-            if let Err(error) = result {
-                warn!("OHOS color mode: {error}");
+            let mut locked = state.lock();
+            match result {
+                Ok(()) => locked.theme_sync.finish_ok(generation, theme),
+                Err(error) => {
+                    locked.theme_sync.finish_err(generation);
+                    warn!("OHOS color mode: {error}");
+                },
             }
         });
     }

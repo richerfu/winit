@@ -39,6 +39,8 @@ mod ohos_unit_tests {
     mod safe_area;
     #[allow(dead_code)]
     mod window_lifecycle;
+    #[allow(dead_code)]
+    mod window_policy;
 }
 
 #[cfg(android_platform)]
