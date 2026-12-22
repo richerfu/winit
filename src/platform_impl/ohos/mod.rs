@@ -5,6 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt::{self, Display, Formatter};
 use std::hash::Hash;
 use std::marker::PhantomData;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -27,7 +28,6 @@ use openharmony_ability::{
 use smol_str::SmolStr;
 use tracing::{trace, warn};
 
-use super::callback_guard::{lock_recovering, run_callback_guarded};
 use crate::cursor::{Cursor, CustomCursor, CustomCursorSource};
 use crate::error::{self, EventLoopError};
 use crate::event::{
@@ -562,7 +562,7 @@ impl SharedWindowState {
     }
 
     fn lock(&self) -> MutexGuard<'_, WindowState> {
-        lock_recovering(&self.inner)
+        self.inner.lock().unwrap()
     }
 }
 
@@ -1012,7 +1012,7 @@ impl<T: 'static> EventLoop<T> {
             },
             ArkUiInputEvent::Drag(drag) => {
                 let offset = self.window_target.p.shared.lock().surface_position;
-                let events = lock_recovering(&self.window_target.p.drag_drop).event(
+                let events = self.window_target.p.drag_drop.lock().unwrap().event(
                     crate::window::WindowId(self.current_window),
                     drag,
                     offset,
@@ -1394,7 +1394,7 @@ impl<T: 'static> EventLoop<T> {
     }
 
     fn current_window_state(&self) -> Option<Arc<SharedWindowState>> {
-        lock_recovering(&self.window_target.p.windows).get(&self.current_window).cloned()
+        self.window_target.p.windows.lock().unwrap().get(&self.current_window).cloned()
     }
 
     fn cancel_window_drag(&self) {
@@ -1905,10 +1905,7 @@ impl<T: 'static> EventLoop<T> {
             let mut turn = WakeTurn { wake, app: &wake_app, closing: false };
             let destroyed = matches!(event, MainEvent::Destroy);
             if let Some(handler) = handler_opt.as_mut() {
-                // The app's callback runs across the N-API boundary; contain its panic so one
-                // bad event cannot unwind into the Ability host. The event is dropped and later
-                // events still arrive.
-                run_callback_guarded(|| self.single_iteration(event, &mut **handler));
+                self.single_iteration(event, &mut **handler);
             }
             if (destroyed || self.window_target.p.exiting()) && handler_opt.take().is_some() {
                 self.qos.set(false);
@@ -1970,7 +1967,12 @@ impl<T: 'static> EventLoop<T> {
     }
 
     fn registered_windows(&self) -> Vec<(WindowId, Arc<SharedWindowState>)> {
-        let mut windows: Vec<_> = lock_recovering(&self.window_target.p.windows)
+        let mut windows: Vec<_> = self
+            .window_target
+            .p
+            .windows
+            .lock()
+            .unwrap()
             .iter()
             .map(|(id, shared)| (*id, shared.clone()))
             .collect();
@@ -1979,7 +1981,7 @@ impl<T: 'static> EventLoop<T> {
     }
 
     fn request_window_redraw(&self, id: WindowId) {
-        let shared = lock_recovering(&self.window_target.p.windows).get(&id).cloned();
+        let shared = self.window_target.p.windows.lock().unwrap().get(&id).cloned();
         if let Some(shared) = shared {
             shared.request_redraw();
         }
@@ -1995,7 +1997,7 @@ impl<T: 'static> EventLoop<T> {
             self.input_states.get_mut(&id).map(ReleasedPointers::take_from)
         };
         self.input_states.remove(&id);
-        let shared = lock_recovering(&self.window_target.p.windows).get(&id).cloned();
+        let shared = self.window_target.p.windows.lock().unwrap().get(&id).cloned();
         if let Some(shared) = shared {
             shared.release_cursor_grab();
         }
@@ -2048,7 +2050,7 @@ impl<T: 'static> EventLoop<T> {
     where
         F: FnMut(event::Event<T>, &event_loop::ActiveEventLoop) + ?Sized,
     {
-        let shared = lock_recovering(&self.window_target.p.windows).get(&id).cloned();
+        let shared = self.window_target.p.windows.lock().unwrap().get(&id).cloned();
         let Some(shared) = shared else {
             return;
         };
@@ -2070,18 +2072,41 @@ impl<T: 'static> EventLoop<T> {
         drop(dropped_tasks);
         shared.frame.detach_surface();
         self.window_target.p.close_handlers.borrow_mut().remove(&id);
-        lock_recovering(&self.window_target.p.drag_drop).discard_window(crate::window::WindowId(id));
+        self.window_target.p.drag_drop.lock().unwrap().discard_window(crate::window::WindowId(id));
         shared.geometry.cancel();
         drag_drop::cancel_outgoing(Some(crate::window::WindowId(id)));
         self.clear_window_input(id, event_handler);
         self.emit_window_event(id, event::WindowEvent::Destroyed, event_handler);
-        lock_recovering(&self.window_target.p.windows).remove(&id);
+        self.window_target.p.windows.lock().unwrap().remove(&id);
     }
 
-    fn single_iteration<F>(&mut self, event: MainEvent<'_>, event_handler: &mut F)
+    #[cold]
+    fn report_callback_panic(payload: Box<dyn std::any::Any + Send>) {
+        // Dropping a custom panic payload can panic again. Never unwind back into the Ability.
+        if let Err(secondary) = catch_unwind(AssertUnwindSafe(move || {
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("non-string panic payload");
+            warn!("OHOS event callback panicked: {message}");
+        })) {
+            std::mem::forget(secondary);
+        }
+    }
+
+    fn single_iteration<F>(&mut self, event: MainEvent<'_>, handler: &mut F)
     where
         F: FnMut(event::Event<T>, &event_loop::ActiveEventLoop) + ?Sized,
     {
+        // The Ability calls us after run() returns. Contain each application panic at dispatch
+        // so IME restoration, close decisions and queued events still finish in this turn.
+        let event_handler = &mut |event, target: &event_loop::ActiveEventLoop| {
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| handler(event, target))) {
+                Self::report_callback_panic(payload);
+            }
+        };
+
         if self.window_target.p.exiting() {
             self.shutdown(event_handler);
             return;
@@ -2105,11 +2130,11 @@ impl<T: 'static> EventLoop<T> {
             _ => 0,
         };
         let id = WindowId::from_raw(id as usize);
-        let shared = lock_recovering(&self.window_target.p.windows).get(&id).cloned();
+        let shared = self.window_target.p.windows.lock().unwrap().get(&id).cloned();
         if let Some(shared) = shared {
             if self.current_window != id {
                 let old_input = std::mem::take(&mut self.input);
-                if lock_recovering(&self.window_target.p.windows).contains_key(&self.current_window) {
+                if self.window_target.p.windows.lock().unwrap().contains_key(&self.current_window) {
                     self.input_states.insert(self.current_window, old_input);
                 }
                 self.input = self.input_states.remove(&id).unwrap_or_default();
@@ -2131,7 +2156,7 @@ impl<T: 'static> EventLoop<T> {
         };
         event_handler(event::Event::NewEvents(cause), &self.window_target);
         if !self.window_target.p.owns(GLOBAL_WINDOW) {
-            let root = lock_recovering(&self.window_target.p.windows).get(&GLOBAL_WINDOW).cloned();
+            let root = self.window_target.p.windows.lock().unwrap().get(&GLOBAL_WINDOW).cloned();
             if let Some(root) = root {
                 let mut state = root.lock();
                 if state.lifecycle.dropped_by_app && !state.lifecycle.closed {
@@ -2157,7 +2182,7 @@ impl<T: 'static> EventLoop<T> {
             self.close_window(dropped_id, event_handler);
         }
 
-        let registered = lock_recovering(&self.window_target.p.windows).contains_key(&id);
+        let registered = self.window_target.p.windows.lock().unwrap().contains_key(&id);
         if registered
             || matches!(
                 &event,
@@ -2388,7 +2413,7 @@ impl<T: 'static> EventLoop<T> {
             MainEvent::TextInputReadyChanged { window_id, ready } => {
                 let id = WindowId::from_raw(window_id as usize);
                 // User callbacks may reenter create_window and lock the registry.
-                let shared = lock_recovering(&self.window_target.p.windows).get(&id).cloned();
+                let shared = self.window_target.p.windows.lock().unwrap().get(&id).cloned();
                 if let Some(shared) = shared {
                     if ready {
                         let attach = {
@@ -2441,7 +2466,7 @@ impl<T: 'static> EventLoop<T> {
             MainEvent::WindowCloseRequested { window_id } => {
                 let id = WindowId::from_raw(window_id as usize);
                 let alive =
-                    lock_recovering(&self.window_target.p.windows).get(&id).cloned().is_some_and(
+                    self.window_target.p.windows.lock().unwrap().get(&id).cloned().is_some_and(
                         |shared| {
                             let state = shared.lock();
                             self.window_target.p.owns(id)
@@ -2459,7 +2484,7 @@ impl<T: 'static> EventLoop<T> {
                     return;
                 };
                 let id = WindowId::from_raw(window_id as usize);
-                let shared = lock_recovering(&self.window_target.p.windows).get(&id).cloned();
+                let shared = self.window_target.p.windows.lock().unwrap().get(&id).cloned();
                 if let Some(shared) = shared {
                     let (changed, occluded, restored) = {
                         let mut state = shared.lock();
@@ -2520,7 +2545,7 @@ impl<T: 'static> EventLoop<T> {
             },
             MainEvent::PrepareToTerminate { answer } => {
                 let has_root = self.window_target.p.owns(GLOBAL_WINDOW)
-                    && lock_recovering(&self.window_target.p.windows).contains_key(&GLOBAL_WINDOW);
+                    && self.window_target.p.windows.lock().unwrap().contains_key(&GLOBAL_WINDOW);
                 if has_root {
                     self.emit_window_event(
                         GLOBAL_WINDOW,
@@ -2529,7 +2554,7 @@ impl<T: 'static> EventLoop<T> {
                     );
                 }
                 let has_live_windows =
-                    lock_recovering(&self.window_target.p.windows).iter().any(|(&id, shared)| {
+                    self.window_target.p.windows.lock().unwrap().iter().any(|(&id, shared)| {
                         self.window_target.p.owns(id) && !shared.lock().lifecycle.dropped_by_app
                     });
                 if !self.window_target.p.exiting() && (has_root || has_live_windows) {
@@ -2590,7 +2615,11 @@ impl<T: 'static> EventLoop<T> {
                 };
                 shared.geometry.cancel();
                 drag_drop::cancel_outgoing(Some(crate::window::WindowId(id)));
-                lock_recovering(&self.window_target.p.drag_drop)
+                self.window_target
+                    .p
+                    .drag_drop
+                    .lock()
+                    .unwrap()
                     .discard_window(crate::window::WindowId(id));
                 self.clear_window_input(id, event_handler);
                 if dropped {
@@ -2706,7 +2735,7 @@ impl<T: 'static> EventLoop<T> {
             if notify {
                 self.emit_window_event(id, event::WindowEvent::Destroyed, event_handler);
             }
-            lock_recovering(&self.window_target.p.windows).remove(&id);
+            self.window_target.p.windows.lock().unwrap().remove(&id);
         }
         event_handler(event::Event::LoopExiting, &self.window_target);
     }
@@ -2770,7 +2799,7 @@ impl<T: 'static> EventLoop<T> {
             return;
         }
         let Some(shared) =
-            lock_recovering(&self.window_target.p.windows).get(&GLOBAL_WINDOW).cloned()
+            self.window_target.p.windows.lock().unwrap().get(&GLOBAL_WINDOW).cloned()
         else {
             return;
         };
@@ -2835,7 +2864,7 @@ impl<T: 'static> EventLoop<T> {
                 if emit {
                     self.emit_window_event(id, event::WindowEvent::Focused(true), event_handler);
                 }
-                let shared = lock_recovering(&self.window_target.p.windows).get(&id).cloned();
+                let shared = self.window_target.p.windows.lock().unwrap().get(&id).cloned();
                 if let Some(shared) = shared.as_ref() {
                     shared.restore_cursor_grab();
                 }
@@ -2872,7 +2901,7 @@ impl<T: 'static> EventLoop<T> {
                         (delivered, pointers, had_modifiers)
                     })
                 };
-                let shared = lock_recovering(&self.window_target.p.windows).get(&id).cloned();
+                let shared = self.window_target.p.windows.lock().unwrap().get(&id).cloned();
                 if let Some(shared) = shared {
                     shared.release_cursor_grab();
                 }
@@ -2912,7 +2941,7 @@ impl<T: 'static> EventLoop<T> {
                     self.emit_window_event(id, event::WindowEvent::Focused(false), event_handler);
                 }
                 if changed {
-                    let shared = lock_recovering(&self.window_target.p.windows).get(&id).cloned();
+                    let shared = self.window_target.p.windows.lock().unwrap().get(&id).cloned();
                     if let Some(shared) = shared.as_ref() {
                         let mut state = shared.lock();
                         if state.ime_allowed {
@@ -3013,7 +3042,7 @@ impl<T: 'static> EventLoop<T> {
             },
             event_handler,
         );
-        let requested = *lock_recovering(&requested_size);
+        let requested = *requested_size.lock().unwrap();
         if requested != current_size && self.window_target.p.owns(id) {
             shared.request_size(&self.openharmony_app, id, requested);
         }
@@ -3196,7 +3225,10 @@ impl Window {
         #[cfg(feature = "rwh_06")]
         let (parent_id, parent) = match attrs.parent_window() {
             Some(rwh_06::RawWindowHandle::OhosNdk(handle)) => {
-                let found = lock_recovering(&el.windows)
+                let found = el
+                    .windows
+                    .lock()
+                    .unwrap()
                     .iter()
                     .find(|(wid, _)| {
                         el.app
@@ -3288,7 +3320,7 @@ impl Window {
             (WindowId::from_raw(id as usize), initial_show, independent)
         };
         let shared = if root {
-            let existing = lock_recovering(&el.windows).get(&GLOBAL_WINDOW).cloned();
+            let existing = el.windows.lock().unwrap().get(&GLOBAL_WINDOW).cloned();
             if let Some(shared) = existing {
                 let mut state = shared.lock();
                 if state.lifecycle.dropped_by_app {
@@ -3307,7 +3339,7 @@ impl Window {
                         }
                     }
                     drop(state);
-                    lock_recovering(&el.windows).insert(GLOBAL_WINDOW, fresh.clone());
+                    el.windows.lock().unwrap().insert(GLOBAL_WINDOW, fresh.clone());
                     fresh
                 } else {
                     state.focus_emitted = false;
@@ -3317,7 +3349,7 @@ impl Window {
             } else {
                 let fresh = Arc::new(SharedWindowState::new(&el.app, 0, el.visible.get()));
                 fresh.frame.sync_delivery(&el.app, 0, false);
-                lock_recovering(&el.windows).insert(GLOBAL_WINDOW, fresh.clone());
+                el.windows.lock().unwrap().insert(GLOBAL_WINDOW, fresh.clone());
                 fresh
             }
         } else {
@@ -3334,7 +3366,7 @@ impl Window {
                 state.scale_factor = scale;
                 state.independent = independent;
             }
-            lock_recovering(&el.windows).insert(id, shared.clone());
+            el.windows.lock().unwrap().insert(id, shared.clone());
             shared
         };
         let window = Self {
@@ -4575,7 +4607,7 @@ impl Window {
             .native_window_for(self.id.into_raw() as i64)
             .and_then(|window| std::ptr::NonNull::new(window.raw()))
             .ok_or(rwh_06::HandleError::Unavailable)?;
-        if !self.shared.frame.retain_handle(ptr, &mut lock_recovering(&self.borrowed_windows)) {
+        if !self.shared.frame.retain_handle(ptr, &mut self.borrowed_windows.lock().unwrap()) {
             return Err(rwh_06::HandleError::Unavailable);
         }
         Ok(rwh_06::OhosNdkWindowHandle::new(ptr).into())
@@ -4612,7 +4644,7 @@ impl Drop for Window {
         };
         drop(dropped_tasks);
         let window_id = crate::window::WindowId(self.id);
-        lock_recovering(&self.drag_drop).discard_window(window_id);
+        self.drag_drop.lock().unwrap().discard_window(window_id);
         if self.app.is_main_thread() {
             drag_drop::cancel_outgoing(Some(window_id));
         } else if let Ok(scheduler) = self.app.main_thread() {
@@ -4784,6 +4816,58 @@ fn start_cause(control_flow: ControlFlow, start: Instant) -> StartCause {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callback_panics_preserve_input_queue_and_close_decisions() {
+        use event::{Event, WindowEvent};
+
+        struct Payload;
+        impl Drop for Payload {
+            fn drop(&mut self) {
+                panic!("dropping panic payload");
+            }
+        }
+
+        let mut el = EventLoop::new(&PlatformSpecificEventLoopAttributes {
+            openharmony_app: Some(OpenHarmonyApp::new()),
+        })
+        .unwrap();
+        el.resumed = true;
+        el.window_target.p.root_claimed.store(true, Ordering::Release);
+        el.window_target.p.shared.lock().ime_allowed = true;
+        el.user_events_sender.send(1).unwrap();
+        el.user_events_sender.send(2).unwrap();
+
+        let select_all = ImeEvent::ExtendActionEvent(ImeAction::SelectAll);
+        let mut keys = Vec::new();
+        let mut delivered = Vec::new();
+        el.single_iteration(MainEvent::Input(InputEvent::Ime(select_all)), &mut |event, _| {
+            match event {
+                Event::WindowEvent { event: WindowEvent::KeyboardInput { event, .. }, .. } => {
+                    keys.push(event.state);
+                    if event.state.is_pressed() {
+                        panic!("synthetic key press");
+                    }
+                },
+                Event::UserEvent(1) => std::panic::panic_any(Payload),
+                Event::UserEvent(_) | Event::AboutToWait => delivered.push(event),
+                _ => {},
+            }
+        });
+        assert_eq!(keys, [ElementState::Pressed, ElementState::Released]);
+        assert!(el.input.modifiers.is_empty());
+        assert_eq!(delivered, [Event::UserEvent(2), Event::AboutToWait]);
+
+        let answer = openharmony_ability::TerminateAnswer::new();
+        let mut close_requested = false;
+        el.single_iteration(MainEvent::PrepareToTerminate { answer: &answer }, &mut |event, _| {
+            if matches!(event, Event::WindowEvent { event: WindowEvent::CloseRequested, .. }) {
+                close_requested = true;
+                panic!("close requested");
+            }
+        });
+        assert!(close_requested && answer.is_prevented());
+    }
 
     #[test]
     fn physical_sizes_do_not_wrap_negative_values() {

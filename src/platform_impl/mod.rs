@@ -45,11 +45,6 @@ mod ohos_unit_tests {
     mod window_policy;
 }
 
-// Panic containment for the OHOS N-API callbacks. Kept outside the ohos-gated module so it is
-// compiled and unit-tested on the host, where the callback path itself is unavailable.
-#[cfg(any(ohos_platform, test))]
-mod callback_guard;
-
 #[cfg(android_platform)]
 use android as platform;
 #[cfg(ios_platform)]
