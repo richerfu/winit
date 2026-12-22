@@ -5,6 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt::{self, Display, Formatter};
 use std::hash::Hash;
 use std::marker::PhantomData;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -2079,10 +2080,33 @@ impl<T: 'static> EventLoop<T> {
         self.window_target.p.windows.lock().unwrap().remove(&id);
     }
 
-    fn single_iteration<F>(&mut self, event: MainEvent<'_>, event_handler: &mut F)
+    #[cold]
+    fn report_callback_panic(payload: Box<dyn std::any::Any + Send>) {
+        // Dropping a custom panic payload can panic again. Never unwind back into the Ability.
+        if let Err(secondary) = catch_unwind(AssertUnwindSafe(move || {
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("non-string panic payload");
+            warn!("OHOS event callback panicked: {message}");
+        })) {
+            std::mem::forget(secondary);
+        }
+    }
+
+    fn single_iteration<F>(&mut self, event: MainEvent<'_>, handler: &mut F)
     where
         F: FnMut(event::Event<T>, &event_loop::ActiveEventLoop) + ?Sized,
     {
+        // The Ability calls us after run() returns. Contain each application panic at dispatch
+        // so IME restoration, close decisions and queued events still finish in this turn.
+        let event_handler = &mut |event, target: &event_loop::ActiveEventLoop| {
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| handler(event, target))) {
+                Self::report_callback_panic(payload);
+            }
+        };
+
         if self.window_target.p.exiting() {
             self.shutdown(event_handler);
             return;
@@ -4792,6 +4816,58 @@ fn start_cause(control_flow: ControlFlow, start: Instant) -> StartCause {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callback_panics_preserve_input_queue_and_close_decisions() {
+        use event::{Event, WindowEvent};
+
+        struct Payload;
+        impl Drop for Payload {
+            fn drop(&mut self) {
+                panic!("dropping panic payload");
+            }
+        }
+
+        let mut el = EventLoop::new(&PlatformSpecificEventLoopAttributes {
+            openharmony_app: Some(OpenHarmonyApp::new()),
+        })
+        .unwrap();
+        el.resumed = true;
+        el.window_target.p.root_claimed.store(true, Ordering::Release);
+        el.window_target.p.shared.lock().ime_allowed = true;
+        el.user_events_sender.send(1).unwrap();
+        el.user_events_sender.send(2).unwrap();
+
+        let select_all = ImeEvent::ExtendActionEvent(ImeAction::SelectAll);
+        let mut keys = Vec::new();
+        let mut delivered = Vec::new();
+        el.single_iteration(MainEvent::Input(InputEvent::Ime(select_all)), &mut |event, _| {
+            match event {
+                Event::WindowEvent { event: WindowEvent::KeyboardInput { event, .. }, .. } => {
+                    keys.push(event.state);
+                    if event.state.is_pressed() {
+                        panic!("synthetic key press");
+                    }
+                },
+                Event::UserEvent(1) => std::panic::panic_any(Payload),
+                Event::UserEvent(_) | Event::AboutToWait => delivered.push(event),
+                _ => {},
+            }
+        });
+        assert_eq!(keys, [ElementState::Pressed, ElementState::Released]);
+        assert!(el.input.modifiers.is_empty());
+        assert_eq!(delivered, [Event::UserEvent(2), Event::AboutToWait]);
+
+        let answer = openharmony_ability::TerminateAnswer::new();
+        let mut close_requested = false;
+        el.single_iteration(MainEvent::PrepareToTerminate { answer: &answer }, &mut |event, _| {
+            if matches!(event, Event::WindowEvent { event: WindowEvent::CloseRequested, .. }) {
+                close_requested = true;
+                panic!("close requested");
+            }
+        });
+        assert!(close_requested && answer.is_prevented());
+    }
 
     #[test]
     fn physical_sizes_do_not_wrap_negative_values() {
