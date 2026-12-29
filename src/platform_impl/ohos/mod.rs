@@ -883,6 +883,14 @@ impl<T: 'static> EventLoop<T> {
             },
             InputEvent::ArkUi(event) => self.handle_arkui_input_event(event, event_handler),
             InputEvent::Ime(data) => {
+                let kind = match data {
+                    ImeEvent::TextInputEvent(_) => "commit",
+                    ImeEvent::PreviewTextEvent { .. } => "preedit",
+                    ImeEvent::FinishPreviewEvent => "end",
+                    ImeEvent::EnterEvent(_) => "confirm",
+                    _ => "other",
+                };
+                warn!("ZYWindowTrace ime {kind} allowed={}", self.window_target.p.shared.lock().ime_enabled());
                 // IME callbacks can already be queued when the client detaches.
                 if !self.window_target.p.shared.lock().ime_enabled() {
                     return;
@@ -1053,6 +1061,7 @@ impl<T: 'static> EventLoop<T> {
                 let device_id = DeviceId::from_raw(key.device_id);
                 self.emit_raw_key(device_id, key.code, state, event_handler);
                 let repeat = self.sync_key_modifiers(key, state, event_handler);
+                warn!("ZYWindowTrace physical down={} enter={} consumed={} repeat={} preedit={}", state.is_pressed(), matches!(key.code, Keycode::Enter | Keycode::NumpadEnter), key.ime_consumed, repeat, self.window_target.p.shared.lock().ime_preedit_active);
                 if state.is_pressed() && !key.ime_consumed {
                     let window_id = self.current_window.into_raw() as i64;
                     let should_reattach = {
