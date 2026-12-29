@@ -186,11 +186,21 @@ pub trait EventLoopBuilderExtOpenHarmony {
     ///
     /// This must be called on OpenHarmony since the [`OpenHarmonyApp`] is not global state.
     fn with_openharmony_app(&mut self, app: OpenHarmonyApp) -> &mut Self;
+
+    /// Select the native XComponent key stream instead of the default ArkUI pre/post-IME
+    /// stream. Editors may use this when multiple key events arrive during a single frame.
+    /// XComponent provides key codes without ArkUI's layout and lock-state metadata.
+    fn with_raw_keyboard_input(&mut self, raw: bool) -> &mut Self;
 }
 
 impl<T> EventLoopBuilderExtOpenHarmony for EventLoopBuilder<T> {
     fn with_openharmony_app(&mut self, app: OpenHarmonyApp) -> &mut Self {
         self.platform_specific.openharmony_app = Some(app);
+        self
+    }
+
+    fn with_raw_keyboard_input(&mut self, raw: bool) -> &mut Self {
+        self.platform_specific.raw_keyboard_input = raw;
         self
     }
 }

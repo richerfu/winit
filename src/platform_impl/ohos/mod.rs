@@ -674,6 +674,7 @@ impl WindowState {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct PlatformSpecificEventLoopAttributes {
     pub(crate) openharmony_app: Option<OpenHarmonyApp>,
+    pub(crate) raw_keyboard_input: bool,
 }
 
 pub struct EventLoop<T: 'static> {
@@ -702,10 +703,13 @@ impl<T: 'static> EventLoop<T> {
              OpenHarmony or HarmonyNext",
         );
 
-        if let Err(error) =
-            openharmony_app.set_keyboard_input_delivery(KeyboardInputDelivery::ArkUi)
-        {
-            warn!("ArkUI keyboard input unavailable; using raw key codes: {error}");
+        let keyboard = if attributes.raw_keyboard_input {
+            KeyboardInputDelivery::RawXComponent
+        } else {
+            KeyboardInputDelivery::ArkUi
+        };
+        if let Err(error) = openharmony_app.set_keyboard_input_delivery(keyboard) {
+            warn!("Cannot select OHOS keyboard input delivery: {error}");
         }
 
         plugins::register_enabled(openharmony_app).map_err(|error| {
@@ -4911,6 +4915,7 @@ mod tests {
 
         let mut el = EventLoop::new(&PlatformSpecificEventLoopAttributes {
             openharmony_app: Some(OpenHarmonyApp::new()),
+            ..Default::default()
         })
         .unwrap();
         el.resumed = true;
