@@ -422,7 +422,10 @@ impl SharedWindowState {
         let input_type = ime_input_type(self.lock().ime_purpose);
         match app.with_ime_for(window_id, |ime| {
             if openharmony_ability::sdk_api_version() >= 26 {
-                ime.set_consume_key_events(true);
+                // ArkUI already reports per-key IME ownership through its pre/post callbacks.
+                // Asking the editor to consume the key as well suppresses the desktop
+                // IME's Done callback, leaving only a consumed press and an unclaimed release.
+                ime.set_consume_key_events(false);
             }
             ime.try_update_configuration(EnterKey::Done, input_type)
         }) {
