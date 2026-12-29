@@ -28,6 +28,8 @@ mod ohos_unit_tests {
     #[allow(dead_code)]
     mod cursor;
     #[allow(dead_code)]
+    mod features;
+    #[allow(dead_code)]
     mod frame_request;
     #[allow(dead_code)]
     mod main_wake;
