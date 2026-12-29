@@ -422,9 +422,9 @@ impl SharedWindowState {
         let input_type = ime_input_type(self.lock().ime_purpose);
         match app.with_ime_for(window_id, |ime| {
             if openharmony_ability::sdk_api_version() >= 26 {
-                ime.set_consume_key_events(true);
+                ime.set_consume_key_events(false);
             }
-            ime.try_update_configuration(EnterKey::Newline, input_type)
+            ime.try_update_configuration(EnterKey::Done, input_type)
         }) {
             Ok(Ok(())) => true,
             // The binding retains the configuration and invalidates a stale proxy.
