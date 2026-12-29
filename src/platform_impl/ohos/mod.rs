@@ -703,7 +703,7 @@ impl<T: 'static> EventLoop<T> {
         );
 
         if let Err(error) =
-            openharmony_app.set_keyboard_input_delivery(KeyboardInputDelivery::ArkUi)
+            openharmony_app.set_keyboard_input_delivery(KeyboardInputDelivery::RawXComponent)
         {
             warn!("ArkUI keyboard input unavailable; using raw key codes: {error}");
         }
