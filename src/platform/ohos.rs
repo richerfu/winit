@@ -8,6 +8,28 @@
 //!
 //! Winit uses the [openharmony-ability](https://docs.rs/openharmony-ability/) as a
 //! glue crate.
+//!
+//! ## Cargo Features
+//!
+//! By default, the OpenHarmony backend targets the **API 20** (`HarmonyOS 6.0.0(20)`) baseline so
+//! compiled libraries load on API 20+ devices without referencing higher-version NDK symbols.
+//! Cumulative Cargo features opt into native higher-API enhancements and raise [`MIN_API`]:
+//!
+//! * `api-20` (default baseline, [`MIN_API`] `= 20`): explicit alias for the API 20 baseline
+//!   covering window lifecycle, multi-window, NativeVSync, multi-monitor layout,
+//!   keyboard/mouse/touch/stylus/drag, base IME, clipboard, and ArkTS cursor bridge.
+//! * `api-23` ([`MIN_API`] `= 23`): implies `api-20` and enables native cursor grab
+//!   (`Window::set_cursor_grab` via `OH_WindowManager_LockCursor` / `UnlockCursor`), native
+//!   multimodal cursor style and visibility fast paths (`OH_Input_SetPointerStyle` /
+//!   `OH_Input_SetPointerVisible`, with automatic ArkTS bridge fallback), and native ArkUI axis
+//!   existence queries (`OH_ArkUI_AxisEvent_HasAxis`).
+//! * `api-26` ([`MIN_API`] `= 26`): implies `api-23` and enables native IME hardware-key
+//!   consumption configuration (`OH_TextConfig_SetConsumeKeyEvents`).
+//! * `extended-plugins`: enables optional `openharmony-ability` bridge plugins for menus,
+//!   notifications, system state, and accessibility.
+//!
+//! Call [`api_capabilities`] at runtime to inspect the compiled tier intersected with the running
+//! device's SDK API level ([`ApiCapabilities`]).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -19,7 +41,8 @@ use crate::window::{Window, WindowAttributes};
 use self::ability::{Configuration, OpenHarmonyApp, Rect};
 
 pub use crate::platform_impl::{
-    drag_drop, events, file_access, plugins, task, ImeEdit, SafeAreaInsets,
+    api_capabilities, drag_drop, events, file_access, plugins, task, ApiCapabilities, ImeEdit,
+    SafeAreaInsets, MIN_API,
 };
 
 /// Additional methods on [`WindowAttributes`] that are specific to OpenHarmony.
